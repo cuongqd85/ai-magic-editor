@@ -1,0 +1,17 @@
+# Local virtual environment & Python caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Secrets & local API keys (NEVER commit to GitHub)
+config.local.json
+.streamlit/secrets.toml
+.env
+.env.*
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.log
