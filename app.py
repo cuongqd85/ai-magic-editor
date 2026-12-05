@@ -16,12 +16,14 @@ from core.ai_client import (
     inpaint_with_gemini,
     inpaint_with_replicate,
     remove_bg_with_replicate,
+    test_gemini_keys,
 )
 from core.canvas_compat import render_canvas
 from core.config_store import (
     clear_keys,
     is_cloud_environment,
     load_config_with_sources,
+    normalize_key_list,
     save_config,
 )
 from core.document_io import (
@@ -270,21 +272,35 @@ with st.sidebar:
     st.caption(f"Studio chỉnh sửa Ảnh & PDF thông minh • {env_label}")
 
     # --- 1. API Key Configuration (st.secrets -> config.local.json -> UI session) ---
-    with st.expander("🔑 Token AI / API Key", expanded=not bool(cfg.get("gemini_api_key") or cfg.get("replicate_api_key"))):
-        gem_src = key_sources.get("gemini_api_key", "none")
+    active_gemini_keys = normalize_key_list(cfg.get("gemini_api_keys") or cfg.get("gemini_api_key"))
+    with st.expander("🔑 Token AI / API Key", expanded=not bool(active_gemini_keys or cfg.get("replicate_api_key"))):
+        gem_src = key_sources.get("gemini_api_keys", key_sources.get("gemini_api_key", "none"))
         rep_src = key_sources.get("replicate_api_key", "none")
 
         if gem_src == "secrets":
-            st.caption("☁️ **Gemini API Key:** Đang lấy an toàn từ `st.secrets` (để trống ô dưới để giữ nguyên).")
+            st.caption(
+                f"☁️ **Gemini API Keys ({len(active_gemini_keys)} Key):** Đang lấy an toàn từ `st.secrets` "
+                "(để trống bên dưới để giữ nguyên)."
+            )
         elif gem_src == "local":
-            st.caption("💻 **Gemini API Key:** Đã tải từ `config.local.json`.")
+            st.caption(f"💻 **Gemini API Keys ({len(active_gemini_keys)} Key):** Đã tải từ `config.local.json` (hỗ trợ `AQ.` & `AIza...`).")
 
-        gemini_key_in = st.text_input(
-            "Gemini API Key",
-            value="" if gem_src == "secrets" else cfg.get("gemini_api_key", ""),
+        cur_k1 = "" if gem_src == "secrets" else (active_gemini_keys[0] if len(active_gemini_keys) >= 1 else "")
+        cur_k2 = "" if gem_src == "secrets" else (active_gemini_keys[1] if len(active_gemini_keys) >= 2 else "")
+
+        gemini_key_1 = st.text_input(
+            "Gemini API Key 1 (Chính)",
+            value=cur_k1,
             type="password",
-            placeholder="Đang dùng từ Streamlit Secrets (nhập mới để ghi đè)" if gem_src == "secrets" else "AIzaSy...",
-            help="Dùng cho nhận diện Font/Chữ (Vision) và Xóa vật thể (Gemini Image Edit).",
+            placeholder="Đang dùng từ Secrets (nhập để ghi đè)" if gem_src == "secrets" else "AQ.... hoặc AIzaSy...",
+            help="Hỗ trợ cả định dạng Google AI Studio mới (AQ.) và định dạng cũ (AIza...).",
+        )
+        gemini_key_2 = st.text_input(
+            "Gemini API Key 2 (Dự phòng tự động)",
+            value=cur_k2,
+            type="password",
+            placeholder="Đang dùng từ Secrets (tùy chọn)" if gem_src == "secrets" else "AQ.... (tự chuyển khi Key 1 bị 429)",
+            help="Tự động chuyển sang Key 2 nếu Key 1 hết hạn mức (429 Quota Exceeded) hoặc lỗi kết nối.",
         )
 
         if rep_src == "secrets":
@@ -298,18 +314,25 @@ with st.sidebar:
         )
 
         st.markdown("**Cấu hình Model AI**")
-        gemini_vision_models = ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"]
-        cur_gv = cfg.get("gemini_vision_model", "gemini-2.5-flash")
+        gemini_vision_models = [
+            "gemini-3.5-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-3.6-flash",
+            "gemini-3.1-flash-lite",
+            "gemini-2.5-flash",
+        ]
+        cur_gv = cfg.get("gemini_vision_model", "gemini-3.5-flash")
         if cur_gv not in gemini_vision_models:
             gemini_vision_models.insert(0, cur_gv)
         gv_model = st.selectbox("Gemini Nhận diện chữ", gemini_vision_models, index=gemini_vision_models.index(cur_gv))
 
         gemini_img_models = [
+            "gemini-3.1-flash-image",
+            "gemini-3.1-flash-lite-image",
+            "gemini-3-pro-image",
             "gemini-2.5-flash-image",
-            "gemini-2.0-flash-exp-image-generation",
-            "gemini-3-pro-image-preview",
         ]
-        cur_gi = cfg.get("gemini_image_model", "gemini-2.5-flash-image")
+        cur_gi = cfg.get("gemini_image_model", "gemini-3.1-flash-image")
         if cur_gi not in gemini_img_models:
             gemini_img_models.insert(0, cur_gi)
         gi_model = st.selectbox("Gemini Xóa vật thể (Image)", gemini_img_models, index=gemini_img_models.index(cur_gi))
@@ -328,10 +351,18 @@ with st.sidebar:
         col_save, col_clear = st.columns(2)
         save_label = "💾 Áp dụng Key" if on_cloud else "💾 Lưu cấu hình"
         if col_save.button(save_label, use_container_width=True, type="primary"):
-            eff_gemini = gemini_key_in.strip() or (cfg.get("gemini_api_key", "") if gem_src == "secrets" else "")
+            typed_keys = normalize_key_list([gemini_key_1, gemini_key_2])
+            if typed_keys:
+                eff_keys = typed_keys
+            elif gem_src == "secrets":
+                eff_keys = active_gemini_keys
+            else:
+                eff_keys = []
+
             eff_replicate = replicate_key_in.strip() or (cfg.get("replicate_api_key", "") if rep_src == "secrets" else "")
             new_cfg = {
-                "gemini_api_key": eff_gemini,
+                "gemini_api_keys": eff_keys,
+                "gemini_api_key": eff_keys[0] if eff_keys else "",
                 "replicate_api_key": eff_replicate,
                 "gemini_vision_model": gv_model,
                 "gemini_image_model": gi_model,
@@ -341,12 +372,15 @@ with st.sidebar:
             }
             st.session_state.config = new_cfg
             cfg = new_cfg
-            if gemini_key_in.strip():
-                st.session_state.key_sources["gemini_api_key"] = "session" if on_cloud else "local"
+            active_gemini_keys = eff_keys
+            if typed_keys:
+                src_val = "session" if on_cloud else "local"
+                st.session_state.key_sources["gemini_api_keys"] = src_val
+                st.session_state.key_sources["gemini_api_key"] = src_val
             if replicate_key_in.strip():
                 st.session_state.key_sources["replicate_api_key"] = "session" if on_cloud else "local"
             if on_cloud:
-                st.success("Đã áp dụng Key cho phiên này! (Để lưu vĩnh viễn trên Cloud, hãy dán vào Settings → Secrets.)")
+                st.success(f"Đã áp dụng {len(eff_keys)} Gemini Key cho phiên này! (Để lưu vĩnh viễn trên Cloud, hãy dán vào Settings → Secrets.)")
             else:
                 _, msg = save_config(new_cfg)
                 st.success(msg)
@@ -359,6 +393,18 @@ with st.sidebar:
             cfg = reloaded_cfg
             st.info("Đã xóa các API Key lưu cục bộ.")
             st.rerun()
+
+        if st.button("🧪 Kiểm tra kết nối Gemini Key", use_container_width=True):
+            keys_to_test = normalize_key_list([gemini_key_1, gemini_key_2]) or active_gemini_keys
+            if not keys_to_test:
+                st.warning("Chưa có Gemini Key nào để kiểm tra.")
+            else:
+                with st.spinner(f"Đang kiểm tra {len(keys_to_test)} Gemini Key với `{gv_model}`..."):
+                    for res in test_gemini_keys(keys_to_test, model=gv_model):
+                        if res["ok"]:
+                            st.success(f"Key {res['index']} (`{res['masked']}`): {res['detail']}")
+                        else:
+                            st.error(f"Key {res['index']} (`{res['masked']}`): {res['detail']}")
 
     st.divider()
 
@@ -486,11 +532,17 @@ with st.sidebar:
 # ---------------------------------------------------------------------------
 # Header Banner
 # ---------------------------------------------------------------------------
-gemini_ok = bool(cfg.get("gemini_api_key"))
+gemini_keys_active = normalize_key_list(cfg.get("gemini_api_keys") or cfg.get("gemini_api_key"))
+gemini_ok = bool(gemini_keys_active)
 replicate_ok = bool(cfg.get("replicate_api_key"))
+gemini_badge_text = (
+    f"✅ Gemini API ({len(gemini_keys_active)} Keys — Tự động dự phòng)"
+    if len(gemini_keys_active) > 1
+    else ("✅ Gemini API sẵn sàng" if gemini_ok else "⚠️ Chưa nhập Gemini Key")
+)
 badges_html = (
     f'<span class="status-pill {"pill-ok" if gemini_ok else "pill-warn"}">'
-    f'{"✅ Gemini API sẵn sàng" if gemini_ok else "⚠️ Chưa nhập Gemini Key"}</span>'
+    f"{gemini_badge_text}</span>"
     f'<span class="status-pill {"pill-ok" if replicate_ok else "pill-warn"}">'
     f'{"✅ Replicate API sẵn sàng" if replicate_ok else "ℹ️ Replicate Key (tùy chọn)"}</span>'
 )
@@ -612,10 +664,10 @@ with tab_text:
                 with st.spinner("Gemini đang phân tích Font, Cỡ chữ & Màu sắc..."):
                     try:
                         info = analyze_text_region_gemini(
-                            api_key=cfg.get("gemini_api_key", ""),
+                            api_key=gemini_keys_active,
                             full_img=active_img,
                             box=active_box,
-                            model=cfg.get("gemini_vision_model", "gemini-2.5-flash"),
+                            model=cfg.get("gemini_vision_model", "gemini-3.5-flash"),
                         )
                         st.session_state.txt_text = info["text"]
                         st.session_state.txt_font = map_ai_family_to_font(info["font_family"])
@@ -628,8 +680,15 @@ with tab_text:
                         st.session_state.txt_rot = info["rotation_deg"]
                         st.session_state.txt_off_x = 0
                         st.session_state.txt_off_y = 0
+                        meta = info.get("_meta") or {}
+                        fb_note = (
+                            f" (⚡ Tự động dùng Key dự phòng #{meta.get('used_key_index')})"
+                            if meta.get("fallback_triggered")
+                            else ""
+                        )
                         st.success(
-                            f"Đã nhận diện: Font `{info['font_family']}`, Size `{info['font_size_px']}px`, Màu `{info['text_color_hex']}`"
+                            f"Đã nhận diện: Font `{info['font_family']}`, Size `{info['font_size_px']}px`, "
+                            f"Màu `{info['text_color_hex']}`{fb_note}"
                         )
                     except AIClientError as err:
                         st.error(str(err))
@@ -642,13 +701,13 @@ with tab_text:
                 box_mask = create_rect_mask(img_w, img_h, active_box, expand_px=4)
                 with st.spinner("AI đang xóa sạch chữ cũ và tái tạo nền gốc..."):
                     try:
-                        if cfg.get("gemini_api_key"):
+                        if gemini_keys_active:
                             cleaned = inpaint_with_gemini(
-                                api_key=cfg["gemini_api_key"],
+                                api_key=gemini_keys_active,
                                 original_img=active_img,
                                 mask_img=box_mask,
                                 custom_prompt="Erase all text in the marked region and restore clean original paper/background texture.",
-                                model=cfg.get("gemini_image_model", "gemini-2.5-flash-image"),
+                                model=cfg.get("gemini_image_model", "gemini-3.1-flash-image"),
                             )
                         elif cfg.get("replicate_api_key"):
                             cleaned = inpaint_with_replicate(
@@ -824,14 +883,17 @@ with tab_inpaint:
             with st.spinner("Đang xóa vật thể và tái tạo nền tự nhiên..."):
                 try:
                     if inpaint_engine.startswith("Gemini"):
-                        out = inpaint_with_gemini(
-                            api_key=cfg.get("gemini_api_key", ""),
+                        out, meta = inpaint_with_gemini(
+                            api_key=gemini_keys_active,
                             original_img=active_img,
                             mask_img=mask_img,
                             custom_prompt=inpaint_prompt,
-                            model=cfg.get("gemini_image_model", "gemini-2.5-flash-image"),
+                            model=cfg.get("gemini_image_model", "gemini-3.1-flash-image"),
                             feather_px=feather_px,
+                            return_meta=True,
                         )
+                        if meta.get("fallback_triggered"):
+                            st.info(f"⚡ Đã tự động chuyển sang Gemini Key dự phòng #{meta.get('used_key_index')}.")
                     elif inpaint_engine.startswith("Replicate"):
                         out = inpaint_with_replicate(
                             api_key=cfg.get("replicate_api_key", ""),

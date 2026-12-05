@@ -1,9 +1,11 @@
-"""AI Client for Gemini API (google-genai) and Replicate REST API.
+"""AI Client for Gemini API (google-genai, supporting AQ.* & AIza* keys + multi-key fallback)
+and Replicate REST API.
 
 Handles:
-1. Text region OCR & style/font/size/color analysis (Gemini Vision)
-2. Smart Object & Text Removal / Inpainting (Gemini Image Edit & Replicate Inpainting)
-3. AI Background Removal (Replicate RMBG & Gemini fallback)
+1. Text region OCR & style/font/size/color analysis (Gemini Vision with automatic key fallback)
+2. Smart Object & Text Removal / Inpainting (Gemini Image Edit with fallback & Replicate Inpainting)
+3. AI Background Removal (Replicate RMBG)
+4. Live API key connectivity verification
 """
 
 from __future__ import annotations
@@ -13,13 +15,16 @@ import io
 import json
 import re
 import time
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, TypeVar
 
 import numpy as np
 import requests
 from PIL import Image
 
+from core.config_store import mask_api_key, normalize_key_list
 from core.image_ops import blend_inpainted_region, estimate_border_color, rgb_to_hex
+
+T = TypeVar("T")
 
 
 class AIClientError(RuntimeError):
@@ -50,6 +55,141 @@ def _extract_json_block(text: str) -> Dict[str, Any]:
     return json.loads(cleaned)
 
 
+def _is_retryable_key_error(exc: Exception) -> bool:
+    """Return True if the error warrants automatic fallback to the next backup API key."""
+    msg = f"{type(exc).__name__}: {exc}".lower()
+    markers = (
+        "429",
+        "resource_exhausted",
+        "quota",
+        "rate limit",
+        "too many requests",
+        "401",
+        "403",
+        "api_key_invalid",
+        "invalid api key",
+        "permission_denied",
+        "unauthenticated",
+        "500",
+        "502",
+        "503",
+        "504",
+        "unavailable",
+        "deadline",
+        "timeout",
+        "timed out",
+        "connection",
+        "network",
+        "reset by peer",
+    )
+    return any(m in msg for m in markers)
+
+
+def _summarize_short_error(exc: Exception) -> str:
+    txt = str(exc).strip().replace("\n", " ")
+    if "429" in txt or "RESOURCE_EXHAUSTED" in txt:
+        return "429 Hết hạn mức (Quota Exceeded)"
+    if "401" in txt or "403" in txt or "API_KEY_INVALID" in txt:
+        return "Lỗi xác thực Key (401/403)"
+    if "404" in txt or "NOT_FOUND" in txt:
+        return f"Model không khả dụng (404): {txt[:120]}"
+    return txt[:160]
+
+
+def _run_gemini_with_fallback(
+    api_keys: str | Sequence[str],
+    call_fn: Callable[[Any], T],
+    operation_label: str = "Gemini API",
+) -> Tuple[T, Dict[str, Any]]:
+    """Execute a `google-genai` call across a list of API keys (`AQ.*` or `AIza*`),
+    automatically failing over to the next key on quota (429), auth, or connection errors.
+    """
+    keys = normalize_key_list(api_keys)
+    if not keys:
+        raise AIClientError(
+            "Chưa có Gemini API Key. Vui lòng nhập Key (định dạng AQ. hoặc AIza...) ở Sidebar hoặc Streamlit Secrets."
+        )
+
+    try:
+        from google import genai
+    except ImportError as exc:
+        raise AIClientError(f"Chưa cài thư viện google-genai: {exc}") from exc
+
+    errors: List[str] = []
+    for idx, key in enumerate(keys, start=1):
+        try:
+            # google-genai sends `x-goog-api-key` cleanly for both `AQ.*` and `AIza*` keys
+            client = genai.Client(api_key=key)
+            result = call_fn(client)
+            meta = {
+                "used_key_index": idx,
+                "total_keys": len(keys),
+                "used_key_masked": mask_api_key(key),
+                "fallback_triggered": idx > 1,
+                "previous_errors": errors,
+            }
+            return result, meta
+        except Exception as exc:
+            short_err = _summarize_short_error(exc)
+            errors.append(f"Key {idx} ({mask_api_key(key)}): {short_err}")
+            has_next = idx < len(keys)
+            if has_next and _is_retryable_key_error(exc):
+                continue
+            # Even on unexpected transport errors, try remaining backup keys before failing
+            if has_next:
+                continue
+
+    detail = " | ".join(errors)
+    extra_tip = ""
+    if all("429" in e for e in errors):
+        extra_tip = (
+            " Gợi ý: Cả các Key đều đang chạm hạn mức 429 cho model này — "
+            "hãy thử model nhẹ hơn (như `gemini-3.5-flash-lite`), bật Billing trên Google AI Studio, "
+            "hoặc chuyển sang Replicate / OpenCV cục bộ."
+        )
+    raise AIClientError(f"Lỗi {operation_label} trên tất cả {len(keys)} Key: {detail}.{extra_tip}")
+
+
+def test_gemini_keys(
+    api_keys: str | Sequence[str],
+    model: str = "gemini-3.5-flash",
+) -> List[Dict[str, Any]]:
+    """Test each configured Gemini key individually and report status per key."""
+    keys = normalize_key_list(api_keys)
+    if not keys:
+        return []
+
+    from google import genai
+
+    results: List[Dict[str, Any]] = []
+    for idx, key in enumerate(keys, start=1):
+        try:
+            client = genai.Client(api_key=key)
+            resp = client.models.generate_content(
+                model=model,
+                contents="Reply with exact word: OK",
+            )
+            txt = (getattr(resp, "text", None) or "").strip()
+            results.append(
+                {
+                    "index": idx,
+                    "masked": mask_api_key(key),
+                    "ok": True,
+                    "detail": f"Kết nối thành công ({model}) → {txt[:24] or 'OK'}",
+                }
+            )
+        except Exception as exc:
+            results.append(
+                {
+                    "index": idx,
+                    "masked": mask_api_key(key),
+                    "ok": False,
+                    "detail": _summarize_short_error(exc),
+                }
+            )
+    return results
+
+
 def _compute_context_crop(
     img: Image.Image,
     mask: Image.Image,
@@ -67,7 +207,6 @@ def _compute_context_crop(
     mw, mh = mx2 - mx1, my2 - my1
     w, h = img.size
 
-    # If the mask spans most of the image or the image is already compact, use full frame
     if (w <= 1280 and h <= 1280) or (mw * mh > 0.45 * w * h):
         return (0, 0, w, h), img.convert("RGB"), mask_l
 
@@ -78,7 +217,6 @@ def _compute_context_crop(
     cx2 = min(w, mx2 + pad_x)
     cy2 = min(h, my2 + pad_y)
 
-    # Ensure crop is at least 384px in each dim where possible for strong context
     if cx2 - cx1 < 384 and w >= 384:
         extra = (384 - (cx2 - cx1)) // 2 + 1
         cx1 = max(0, cx1 - extra)
@@ -101,17 +239,13 @@ def _create_magenta_overlay(img_rgb: Image.Image, mask_l: Image.Image) -> Image.
 
 
 def analyze_text_region_gemini(
-    api_key: str,
+    api_key: str | Sequence[str],
     full_img: Image.Image,
     box: Tuple[int, int, int, int],
-    model: str = "gemini-2.5-flash",
+    model: str = "gemini-3.5-flash",
 ) -> Dict[str, Any]:
-    """Use Gemini Vision API to read text and estimate font, size (px), color, and style."""
-    if not api_key or not api_key.strip():
-        raise AIClientError("Vui lòng nhập Gemini API Key ở thanh bên trái (Sidebar) trước khi phân tích chữ.")
-
+    """Use Gemini Vision API (with automatic multi-key fallback) to read text and style."""
     try:
-        from google import genai
         from google.genai import types
     except ImportError as exc:
         raise AIClientError(f"Chưa cài thư viện google-genai: {exc}") from exc
@@ -127,6 +261,7 @@ def analyze_text_region_gemini(
     crop = full_img.convert("RGB").crop((cx1, cy1, cx2, cy2))
 
     est_bg_hex = rgb_to_hex(estimate_border_color(full_img, box))
+    crop_png = _pil_to_png_bytes(crop)
 
     prompt = f"""Analyze the text inside this cropped image carefully.
 The cropped image dimensions are {crop.width}px wide by {crop.height}px tall, and the selected text box inside it is {bw}px wide by {bh}px tall.
@@ -143,12 +278,11 @@ Return ONLY a valid JSON object (no markdown, no commentary) with these exact ke
   "rotation_deg": <float clockwise rotation in degrees, usually 0.0>
 }}"""
 
-    client = genai.Client(api_key=api_key.strip())
-    try:
-        response = client.models.generate_content(
+    def _invoke(client: Any) -> Any:
+        return client.models.generate_content(
             model=model,
             contents=[
-                types.Part.from_bytes(data=_pil_to_png_bytes(crop), mime_type="image/png"),
+                types.Part.from_bytes(data=crop_png, mime_type="image/png"),
                 prompt,
             ],
             config=types.GenerateContentConfig(
@@ -156,8 +290,12 @@ Return ONLY a valid JSON object (no markdown, no commentary) with these exact ke
                 response_mime_type="application/json",
             ),
         )
-    except Exception as exc:
-        raise AIClientError(f"Lỗi gọi Gemini API ({model}): {exc}") from exc
+
+    response, meta = _run_gemini_with_fallback(
+        api_key,
+        _invoke,
+        operation_label=f"Gemini Vision ({model})",
+    )
 
     raw_text = getattr(response, "text", None) or ""
     if not raw_text:
@@ -195,23 +333,21 @@ Return ONLY a valid JSON object (no markdown, no commentary) with these exact ke
         "bg_color_hex": str(data.get("bg_color_hex", est_bg_hex)),
         "alignment": align,
         "rotation_deg": rot,
+        "_meta": meta,
     }
 
 
 def inpaint_with_gemini(
-    api_key: str,
+    api_key: str | Sequence[str],
     original_img: Image.Image,
     mask_img: Image.Image,
     custom_prompt: str = "",
-    model: str = "gemini-2.5-flash-image",
+    model: str = "gemini-3.1-flash-image",
     feather_px: int = 5,
-) -> Image.Image:
-    """Use Gemini native image-editing model to erase masked content and restore background."""
-    if not api_key or not api_key.strip():
-        raise AIClientError("Vui lòng nhập Gemini API Key ở Sidebar trước khi dùng AI Inpainting.")
-
+    return_meta: bool = False,
+) -> Image.Image | Tuple[Image.Image, Dict[str, Any]]:
+    """Use Gemini native image-editing model (with multi-key fallback) to erase masked content."""
     try:
-        from google import genai
         from google.genai import types
     except ImportError as exc:
         raise AIClientError(f"Chưa cài thư viện google-genai: {exc}") from exc
@@ -219,7 +355,6 @@ def inpaint_with_gemini(
     crop_box, crop_img, crop_mask = _compute_context_crop(original_img, mask_img)
     guide_img = _create_magenta_overlay(crop_img, crop_mask)
 
-    # Cap payload size sent to Gemini to <= 1280px max side for speed & stability
     max_side = 1280
     scale = min(max_side / max(1, crop_img.width), max_side / max(1, crop_img.height), 1.0)
     if scale < 1.0:
@@ -229,6 +364,9 @@ def inpaint_with_gemini(
     else:
         send_orig = crop_img
         send_guide = guide_img
+
+    orig_png = _pil_to_png_bytes(send_orig)
+    guide_png = _pil_to_png_bytes(send_guide)
 
     extra_hint = f" Additional user guidance: {custom_prompt.strip()}." if custom_prompt.strip() else ""
     prompt = (
@@ -241,21 +379,24 @@ def inpaint_with_gemini(
         f"{extra_hint}"
     )
 
-    client = genai.Client(api_key=api_key.strip())
-    try:
-        response = client.models.generate_content(
+    def _invoke(client: Any) -> Any:
+        return client.models.generate_content(
             model=model,
             contents=[
-                types.Part.from_bytes(data=_pil_to_png_bytes(send_orig), mime_type="image/png"),
-                types.Part.from_bytes(data=_pil_to_png_bytes(send_guide), mime_type="image/png"),
+                types.Part.from_bytes(data=orig_png, mime_type="image/png"),
+                types.Part.from_bytes(data=guide_png, mime_type="image/png"),
                 prompt,
             ],
             config=types.GenerateContentConfig(
                 response_modalities=["IMAGE", "TEXT"],
             ),
         )
-    except Exception as exc:
-        raise AIClientError(f"Lỗi gọi Gemini Inpainting ({model}): {exc}") from exc
+
+    response, meta = _run_gemini_with_fallback(
+        api_key,
+        _invoke,
+        operation_label=f"Gemini Inpainting ({model})",
+    )
 
     out_img: Optional[Image.Image] = None
     candidates = getattr(response, "candidates", None) or []
@@ -274,13 +415,14 @@ def inpaint_with_gemini(
         msg = getattr(response, "text", "") or "Model không trả về ảnh đầu ra."
         raise AIClientError(
             f"Gemini ({model}) không trả về ảnh đã xử lý. Hãy chọn model hỗ trợ xuất ảnh "
-            f"(như `gemini-2.5-flash-image` hoặc `gemini-2.0-flash-exp-image-generation`). Chi tiết: {msg[:250]}"
+            f"(như `gemini-3.1-flash-image` hoặc `gemini-3.1-flash-lite-image`). Chi tiết: {msg[:250]}"
         )
 
-    # Blend restored patch back into the exact crop and paste onto full-res original
     blended_crop = blend_inpainted_region(crop_img, out_img, crop_mask, feather_px=feather_px)
     result = original_img.convert("RGB").copy()
     result.paste(blended_crop, (crop_box[0], crop_box[1]))
+    if return_meta:
+        return result, meta
     return result
 
 
@@ -310,7 +452,6 @@ def _run_replicate_prediction(
         body = {"input": payload_input}
 
     resp = requests.post(url, headers=headers, json=body, timeout=70)
-    # Some community models without an official deployment endpoint require resolving latest_version
     if resp.status_code == 404 and ":" not in slug and "/" in slug:
         meta = requests.get(
             f"https://api.replicate.com/v1/models/{slug}",
@@ -380,7 +521,6 @@ def inpaint_with_replicate(
     """Run Inpainting on Replicate (LaMa / Flux Fill / SDXL Inpainting) and blend cleanly."""
     crop_box, crop_img, crop_mask = _compute_context_crop(original_img, mask_img)
 
-    # Cap crop dimensions for fast & reliable Replicate inference
     max_side = 1536
     scale = min(max_side / max(1, crop_img.width), max_side / max(1, crop_img.height), 1.0)
     if scale < 1.0:
