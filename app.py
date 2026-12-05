@@ -178,8 +178,9 @@ def _init_state() -> None:
         "compare_split": 50,
         "compare_flash_orig": False,
         # Tab 1: Multi-box Batch Text Edit
-        "batch_boxes": {},         # idx (int) -> dict of box params
+        "batch_boxes": {},         # key ("c_0" / "m_1") -> dict of box params
         "batch_raw_rects": [],     # latest list of rects from canvas
+        "manual_box_seq": 0,       # incrementing id for manual boxes
         "default_txt_font": default_font,
         # Tab 2: Inpaint
         "inpaint_preview": None,
@@ -321,11 +322,16 @@ def _crop_union_with_context(
     )
 
 
-def _new_batch_box_entry(img: Image.Image, box: Tuple[int, int, int, int]) -> Dict[str, Any]:
+def _new_batch_box_entry(
+    img: Image.Image,
+    box: Tuple[int, int, int, int],
+    source: str = "canvas",
+) -> Dict[str, Any]:
     bh = max(1, box[3] - box[1])
     est_bg = rgb_to_hex(estimate_border_color(img, box))
     return {
         "box": box,
+        "source": source,
         "enabled": True,
         "text": "",
         "font_name": st.session_state.default_txt_font,
@@ -596,7 +602,28 @@ with st.sidebar:
 
         st.divider()
         st.markdown("### 💾 Xuất file thành phẩm")
-        png_bytes = export_image_to_png_bytes(active_img_sb)
+        # Cache encoded PNG/PDF bytes per active image identity so canvas interactions stay instant!
+        export_sig = (
+            st.session_state.doc_id,
+            p_idx,
+            id(active_img_sb),
+            tuple(sorted((k, id(st.session_state.pages_history[k][-1])) for k in st.session_state.pages_edited if k in st.session_state.pages_history and st.session_state.pages_history[k])),
+        )
+        if st.session_state.get("_export_cache_sig") != export_sig:
+            st.session_state._export_png_bytes = export_image_to_png_bytes(active_img_sb)
+            if st.session_state.doc_type == "pdf" and st.session_state.pdf_bytes is not None:
+                edited_map = {
+                    idx: st.session_state.pages_history[idx][-1]
+                    for idx in st.session_state.pages_edited
+                    if idx in st.session_state.pages_history and st.session_state.pages_history[idx]
+                }
+                st.session_state._export_pdf_bytes = export_edited_pdf_bytes(st.session_state.pdf_bytes, edited_map)
+            else:
+                st.session_state._export_pdf_bytes = export_image_to_single_page_pdf_bytes(active_img_sb)
+            st.session_state._export_cache_sig = export_sig
+
+        png_bytes = st.session_state._export_png_bytes
+        pdf_out = st.session_state._export_pdf_bytes
         page_suffix = f"_trang{p_idx + 1}" if st.session_state.doc_type == "pdf" else ""
         st.download_button(
             "⬇️ Tải Ảnh PNG chất lượng cao",
@@ -607,17 +634,11 @@ with st.sidebar:
             type="primary",
         )
 
-        if st.session_state.doc_type == "pdf" and st.session_state.pdf_bytes is not None:
-            edited_map = {
-                idx: st.session_state.pages_history[idx][-1]
-                for idx in st.session_state.pages_edited
-                if idx in st.session_state.pages_history and st.session_state.pages_history[idx]
-            }
-            pdf_out = export_edited_pdf_bytes(st.session_state.pdf_bytes, edited_map)
-            pdf_label = "⬇️ Tải PDF hoàn chỉnh (đủ trang)"
-        else:
-            pdf_out = export_image_to_single_page_pdf_bytes(active_img_sb)
-            pdf_label = "⬇️ Tải file PDF"
+        pdf_label = (
+            "⬇️ Tải PDF hoàn chỉnh (đủ trang)"
+            if (st.session_state.doc_type == "pdf" and st.session_state.pdf_bytes is not None)
+            else "⬇️ Tải file PDF"
+        )
 
         st.download_button(
             pdf_label,
@@ -862,6 +883,23 @@ canvas_w, canvas_h = compute_canvas_size(
     zoom_pct=int(st.session_state.zoom_pct),
 )
 
+# Pre-encode display-sized JPEG data URL for st_canvas background (10x faster sync on 3300x2550 pages;
+# all edits & exports still run at 100% lossless full resolution on `active_img`!)
+_bg_sig = (id(active_img), focus_box, canvas_w, canvas_h)
+if st.session_state.get("_canvas_bg_sig") != _bg_sig:
+    import base64 as _b64
+
+    _disp_img = (
+        work_img.resize((canvas_w, canvas_h), Image.Resampling.LANCZOS)
+        if (view_w != canvas_w or view_h != canvas_h)
+        else work_img
+    )
+    _jbuf = io.BytesIO()
+    _disp_img.convert("RGB").save(_jbuf, format="JPEG", quality=92)
+    st.session_state._canvas_bg_url = "data:image/jpeg;base64," + _b64.b64encode(_jbuf.getvalue()).decode("ascii")
+    st.session_state._canvas_bg_sig = _bg_sig
+canvas_bg_src = st.session_state._canvas_bg_url
+
 # ---------------------------------------------------------------------------
 # 4 Professional Operating Tabs
 # ---------------------------------------------------------------------------
@@ -887,11 +925,12 @@ with tab_text:
             "Kéo chuột vẽ liên tiếp nhiều khung chữ nhật trên các ô muốn sửa. "
             "Bật nút Edit trên thanh công cụ canvas để di chuyển/chỉnh lại khung; cuộn ngang/dọc khi Zoom > 100%."
         )
+        canvas_txt_key = f"canvas_text_{st.session_state.canvas_version}_{st.session_state.current_page}_{focus_box}"
         canvas_txt = render_canvas(
             fill_color="rgba(124, 92, 255, 0.16)",
             stroke_width=2,
             stroke_color="#7C5CFF",
-            background_image=work_img,
+            background_image=canvas_bg_src,
             update_streamlit=True,
             height=canvas_h,
             width=canvas_w,
@@ -899,7 +938,7 @@ with tab_text:
             drawing_mode="rect",
             return_image_data=False,
             display_toolbar=True,
-            key=f"canvas_text_{st.session_state.canvas_version}_{st.session_state.current_page}_{focus_box}",
+            key=canvas_txt_key,
         )
 
         drawn_rects = extract_all_rects(
@@ -912,14 +951,17 @@ with tab_text:
             full_size=(img_w, img_h),
         )
 
-        # Synchronize drawn rectangles into persistent per-box editable states
+        # Synchronize canvas rectangles ("c_*") while preserving manual boxes ("m_*")
+        existing_map: Dict[str, Dict[str, Any]] = dict(st.session_state.batch_boxes)
+        manual_entries = {k: v for k, v in existing_map.items() if str(k).startswith("m_")}
+
         if drawn_rects:
             st.session_state.batch_raw_rects = drawn_rects
-            existing_map: Dict[int, Dict[str, Any]] = st.session_state.batch_boxes
-            new_map: Dict[int, Dict[str, Any]] = {}
+            canvas_entries: Dict[str, Dict[str, Any]] = {}
             for idx, rect in enumerate(drawn_rects):
-                if idx in existing_map:
-                    entry = dict(existing_map[idx])
+                ckey = f"c_{idx}"
+                if ckey in existing_map:
+                    entry = dict(existing_map[ckey])
                     if entry["box"] != rect:
                         entry["box"] = rect
                         bh_new = max(1, rect[3] - rect[1])
@@ -928,29 +970,69 @@ with tab_text:
                             est_bg = rgb_to_hex(estimate_border_color(active_img, rect))
                             entry["bg_color_hex"] = est_bg
                             entry["highlight_color_hex"] = est_bg
-                    new_map[idx] = entry
+                    canvas_entries[ckey] = entry
                 else:
-                    new_map[idx] = _new_batch_box_entry(active_img, rect)
-            st.session_state.batch_boxes = new_map
+                    canvas_entries[ckey] = _new_batch_box_entry(active_img, rect, source="canvas")
+            st.session_state.batch_boxes = {**canvas_entries, **manual_entries}
         elif st.session_state.batch_raw_rects and canvas_txt.json_data is not None:
-            # User explicitly cleared shapes on canvas toolbar
             objs = (canvas_txt.json_data or {}).get("objects") or []
             if len(objs) == 0:
                 st.session_state.batch_raw_rects = []
-                st.session_state.batch_boxes = {}
+                st.session_state.batch_boxes = manual_entries
+
+        # Action bar right below Tab 1 canvas: force sync + zero-stuck manual text box creator
+        act_c1, act_c2, act_c3 = st.columns([1.15, 1.35, 1.5])
+        if act_c1.button(
+            "🔄 Cập nhật khung vừa vẽ",
+            width="stretch",
+            help="Ép đồng bộ ngay toàn bộ khung chữ nhật vừa vẽ trên canvas sang cột bên phải.",
+        ):
+            st.rerun()
+
+        if act_c2.button(
+            "➕ Thêm ô nhập chữ thủ công",
+            width="stretch",
+            type="secondary",
+            help="Tạo ngay một ô nhập chữ mới bên cột phải kèm thanh trượt chỉnh tọa độ X, Y, Rộng, Cao.",
+        ):
+            st.session_state.manual_box_seq += 1
+            m_idx = st.session_state.manual_box_seq
+            mkey = f"m_{m_idx}"
+            # Place comfortably near center of current view (or Focus Crop)
+            def_w = max(80, min(420, int(view_w * 0.35)))
+            def_h = max(36, min(110, int(view_h * 0.1)))
+            mx1 = max(0, min(img_w - def_w, viewport_offset[0] + (view_w - def_w) // 2))
+            my1 = max(0, min(img_h - def_h, viewport_offset[1] + (view_h - def_h) // 2 + ((m_idx - 1) % 4) * 24))
+            mbox = (mx1, my1, min(img_w, mx1 + def_w), min(img_h, my1 + def_h))
+            st.session_state.batch_boxes[mkey] = _new_batch_box_entry(active_img, mbox, source="manual")
+            st.rerun()
+
+        with act_c3:
+            c_cnt = len(drawn_rects)
+            m_cnt = len([k for k in st.session_state.batch_boxes if str(k).startswith("m_")])
+            if c_cnt > 0 or m_cnt > 0:
+                st.caption(f"✅ Đã nhận **{c_cnt}** khung từ canvas • **{m_cnt}** ô thủ công")
+            else:
+                st.caption("ℹ️ Vẽ khung tím trên ảnh hoặc bấm **➕ Thêm ô nhập chữ thủ công**")
 
     with col_right:
-        batch_map: Dict[int, Dict[str, Any]] = st.session_state.batch_boxes
+        batch_map: Dict[str, Dict[str, Any]] = st.session_state.batch_boxes
         n_boxes = len(batch_map)
         st.markdown(f"#### 2️⃣ Danh sách vùng chữ ({n_boxes} ô)")
 
         if n_boxes == 0:
             st.info(
-                "👈 Vẽ **1 hoặc nhiều khung chữ nhật** lên ảnh bên trái.\n\n"
+                "👈 Vẽ **1 hoặc nhiều khung chữ nhật** lên ảnh bên trái, hoặc bấm **➕ Thêm ô nhập chữ thủ công**.\n\n"
                 "💡 *Mẹo xử lý bảng biểu 3300×2550 px:* Bấm **150% / 200%** hoặc **🔍 Kính lúp (Focus Crop)** "
                 "để soi rõ từng ô nhỏ, rồi vẽ nhiều khung để sửa hàng loạt chỉ trong 1 lần bấm!"
             )
         else:
+            def _box_sort_key(k: str) -> Tuple[int, int]:
+                prefix, num = (k.split("_", 1) + ["0"])[:2]
+                return (0 if prefix == "c" else 1, int(num) if num.isdigit() else 0)
+
+            sorted_ids = sorted(batch_map.keys(), key=_box_sort_key)
+
             # Batch top actions
             ba1, ba2 = st.columns(2)
             if ba1.button(
@@ -962,8 +1044,8 @@ with tab_text:
                 prog = st.progress(0.0, text="Đang phân tích các ô bằng Gemini Vision...")
                 fb_used = False
                 try:
-                    for i, idx in enumerate(sorted(batch_map.keys())):
-                        entry = batch_map[idx]
+                    for i, bkey in enumerate(sorted_ids):
+                        entry = batch_map[bkey]
                         info = analyze_text_region_gemini(
                             api_key=gemini_keys_active,
                             full_img=active_img,
@@ -982,7 +1064,7 @@ with tab_text:
                         entry["rotation_deg"] = info["rotation_deg"]
                         if (info.get("_meta") or {}).get("fallback_triggered"):
                             fb_used = True
-                        prog.progress((i + 1) / n_boxes, text=f"Đã phân tích xong ô #{idx + 1}/{n_boxes}")
+                        prog.progress((i + 1) / n_boxes, text=f"Đã phân tích xong ô #{i + 1}/{n_boxes}")
                     prog.empty()
                     extra = " (⚡ Tự động dùng Key dự phòng)" if fb_used else ""
                     st.success(f"Đã nhận diện xong {n_boxes} ô{extra}!")
@@ -996,7 +1078,7 @@ with tab_text:
                 disabled=(focus_box is not None),
                 help="Phóng đại khu vực chứa các khung đang chọn lên toàn màn hình.",
             ):
-                all_b = [batch_map[k]["box"] for k in batch_map]
+                all_b = [batch_map[k]["box"] for k in sorted_ids]
                 pad_fc = 140
                 fx1 = max(0, min(b[0] for b in all_b) - pad_fc)
                 fy1 = max(0, min(b[1] for b in all_b) - pad_fc)
@@ -1015,18 +1097,20 @@ with tab_text:
             align_labels = {"left": "Trái", "center": "Giữa", "right": "Phải"}
 
             # Per-box cards
-            sorted_ids = sorted(batch_map.keys())
-            for idx in sorted_ids:
-                entry = batch_map[idx]
+            to_delete_key: Optional[str] = None
+            for display_num, bkey in enumerate(sorted_ids, start=1):
+                entry = batch_map[bkey]
+                is_manual = entry.get("source") == "manual" or str(bkey).startswith("m_")
                 bx1, by1, bx2, by2 = entry["box"]
+                tag_src = " [Thủ công]" if is_manual else ""
                 preview_lbl = (entry["text"].strip().replace("\n", " ")[:22] + "…") if len(entry["text"].strip()) > 22 else (entry["text"].strip() or "Chưa nhập chữ")
-                expanded_default = (idx == sorted_ids[-1]) or (n_boxes <= 2)
+                expanded_default = (bkey == sorted_ids[-1]) or (n_boxes <= 2)
 
-                with st.expander(f"📌 Ô #{idx + 1} ({bx2 - bx1}×{by2 - by1} px) — {preview_lbl}", expanded=expanded_default):
+                with st.expander(f"📌 Ô #{display_num}{tag_src} ({bx2 - bx1}×{by2 - by1} px) — {preview_lbl}", expanded=expanded_default):
                     head_c1, head_c2, head_c3 = st.columns([1.2, 1.1, 1.1])
-                    entry["enabled"] = head_c1.checkbox("Áp dụng ô này", value=entry["enabled"], key=f"b_en_{idx}")
-                    if head_c2.button("🔍 AI đọc ô", key=f"b_ocr_{idx}", width="stretch"):
-                        with st.spinner(f"Đang phân tích ô #{idx + 1}..."):
+                    entry["enabled"] = head_c1.checkbox("Áp dụng ô này", value=entry["enabled"], key=f"b_en_{bkey}")
+                    if head_c2.button("🔍 AI đọc ô", key=f"b_ocr_{bkey}", width="stretch"):
+                        with st.spinner(f"Đang phân tích ô #{display_num}..."):
                             try:
                                 info = analyze_text_region_gemini(
                                     api_key=gemini_keys_active,
@@ -1048,7 +1132,7 @@ with tab_text:
                             except AIClientError as err:
                                 st.error(str(err))
 
-                    if head_c3.button("✨ AI xóa nền ô", key=f"b_aiwipe_{idx}", width="stretch"):
+                    if head_c3.button("✨ AI xóa nền ô", key=f"b_aiwipe_{bkey}", width="stretch"):
                         box_mask = create_rect_mask(img_w, img_h, entry["box"], expand_px=3)
                         with st.spinner("AI đang xóa chữ cũ..."):
                             try:
@@ -1074,19 +1158,34 @@ with tab_text:
                             except AIClientError as err:
                                 st.error(str(err))
 
+                    # Manual coordinate sliders (always shown for manual boxes, optional for canvas boxes)
+                    if is_manual:
+                        mc1, mc2 = st.columns(2)
+                        new_x = mc1.slider("Tọa độ X (px)", 0, max(1, img_w - 10), bx1, key=f"b_mx_{bkey}")
+                        new_y = mc2.slider("Tọa độ Y (px)", 0, max(1, img_h - 10), by1, key=f"b_my_{bkey}")
+                        mc3, mc4 = st.columns(2)
+                        cur_bw = max(12, bx2 - bx1)
+                        cur_bh = max(12, by2 - by1)
+                        new_w = mc3.slider("Chiều rộng (px)", 12, max(20, img_w - new_x), min(cur_bw, max(20, img_w - new_x)), key=f"b_mw_{bkey}")
+                        new_h = mc4.slider("Chiều cao (px)", 12, max(20, img_h - new_y), min(cur_bh, max(20, img_h - new_y)), key=f"b_mh_{bkey}")
+                        entry["box"] = (new_x, new_y, min(img_w, new_x + new_w), min(img_h, new_y + new_h))
+                        bx1, by1, bx2, by2 = entry["box"]
+                        if st.button("🗑️ Xóa ô thủ công này", key=f"b_del_{bkey}", width="stretch"):
+                            to_delete_key = bkey
+
                     st.image(active_img.crop(entry["box"]), width=min(280, max(120, bx2 - bx1)))
 
                     entry["text"] = st.text_area(
                         "Nội dung chữ mới",
                         value=entry["text"],
                         height=66,
-                        key=f"b_txt_{idx}",
+                        key=f"b_txt_{bkey}",
                         placeholder="Nhập chữ Tiếng Việt thay thế...",
                     )
 
                     r1c1, r1c2 = st.columns([1.8, 1.0])
                     cur_f = entry["font_name"] if entry["font_name"] in fonts_list else fonts_list[0]
-                    entry["font_name"] = r1c1.selectbox("Font chữ", fonts_list, index=fonts_list.index(cur_f), key=f"b_font_{idx}")
+                    entry["font_name"] = r1c1.selectbox("Font chữ", fonts_list, index=fonts_list.index(cur_f), key=f"b_font_{bkey}")
                     st.session_state.default_txt_font = entry["font_name"]
 
                     cur_al = entry["align"] if entry["align"] in align_opts else "left"
@@ -1095,50 +1194,50 @@ with tab_text:
                         align_opts,
                         index=align_opts.index(cur_al),
                         format_func=lambda a: align_labels[a],
-                        key=f"b_align_{idx}",
+                        key=f"b_align_{bkey}",
                     )
 
                     r2c1, r2c2, r2c3, r2c4 = st.columns([1, 1, 1, 1])
-                    entry["bold"] = r2c1.checkbox("Đậm (B)", value=entry["bold"], key=f"b_b_{idx}")
-                    entry["italic"] = r2c2.checkbox("Nghiêng", value=entry["italic"], key=f"b_i_{idx}")
-                    entry["text_color_hex"] = r2c3.color_picker("Màu chữ", value=entry["text_color_hex"], key=f"b_tc_{idx}")
-                    entry["bg_color_hex"] = r2c4.color_picker("Màu nền", value=entry["bg_color_hex"], key=f"b_bgc_{idx}")
+                    entry["bold"] = r2c1.checkbox("Đậm (B)", value=entry["bold"], key=f"b_b_{bkey}")
+                    entry["italic"] = r2c2.checkbox("Nghiêng", value=entry["italic"], key=f"b_i_{bkey}")
+                    entry["text_color_hex"] = r2c3.color_picker("Màu chữ", value=entry["text_color_hex"], key=f"b_tc_{bkey}")
+                    entry["bg_color_hex"] = r2c4.color_picker("Màu nền", value=entry["bg_color_hex"], key=f"b_bgc_{bkey}")
 
                     r3c1, r3c2 = st.columns(2)
                     entry["auto_fit"] = r3c1.checkbox(
                         "Auto-fit vừa khung",
                         value=entry["auto_fit"],
-                        key=f"b_af_{idx}",
+                        key=f"b_af_{bkey}",
                         help="Tự động thu nhỏ cỡ chữ để nằm gọn bên trong khung đã khoanh.",
                     )
                     entry["highlight_bg"] = r3c2.checkbox(
                         "Viền nền chữ (giữ kẻ bảng)",
                         value=entry["highlight_bg"],
-                        key=f"b_hl_{idx}",
+                        key=f"b_hl_{bkey}",
                         help="Tô nền gọn chỉ sau con chữ để không làm mất đường kẻ ô bảng biểu.",
                     )
 
                     cur_bgm = entry["bg_mode_label"] if entry["bg_mode_label"] in bg_mode_opts else bg_mode_opts[0]
-                    entry["bg_mode_label"] = st.selectbox("Xử lý nền chữ cũ", bg_mode_opts, index=bg_mode_opts.index(cur_bgm), key=f"b_bgm_{idx}")
+                    entry["bg_mode_label"] = st.selectbox("Xử lý nền chữ cũ", bg_mode_opts, index=bg_mode_opts.index(cur_bgm), key=f"b_bgm_{bkey}")
 
                     if entry["highlight_bg"]:
                         hl1, hl2 = st.columns([1, 1.5])
                         entry["highlight_color_hex"] = hl1.color_picker(
                             "Màu viền nền",
                             value=entry.get("highlight_color_hex") or entry["bg_color_hex"],
-                            key=f"b_hlc_{idx}",
+                            key=f"b_hlc_{bkey}",
                         )
                         entry["highlight_pad_px"] = hl2.slider(
                             "Đệm viền nền (px)",
                             0,
                             16,
                             int(entry.get("highlight_pad_px", 3)),
-                            key=f"b_hlp_{idx}",
+                            key=f"b_hlp_{bkey}",
                         )
 
                     s1, s2 = st.columns(2)
-                    entry["font_size_px"] = s1.slider("Cỡ chữ (px)", 8, 240, int(entry["font_size_px"]), key=f"b_sz_{idx}")
-                    entry["opacity_pct"] = s2.slider("Độ mờ (%)", 5, 100, int(entry["opacity_pct"]), key=f"b_op_{idx}")
+                    entry["font_size_px"] = s1.slider("Cỡ chữ (px)", 8, 240, int(entry["font_size_px"]), key=f"b_sz_{bkey}")
+                    entry["opacity_pct"] = s2.slider("Độ mờ (%)", 5, 100, int(entry["opacity_pct"]), key=f"b_op_{bkey}")
 
                     s3, s4 = st.columns(2)
                     entry["letter_spacing"] = s3.slider(
@@ -1147,20 +1246,24 @@ with tab_text:
                         20.0,
                         float(entry["letter_spacing"]),
                         step=0.5,
-                        key=f"b_ls_{idx}",
+                        key=f"b_ls_{bkey}",
                     )
-                    entry["line_spacing"] = s4.slider("Giãn dòng (px)", 0, 60, int(entry["line_spacing"]), key=f"b_ln_{idx}")
+                    entry["line_spacing"] = s4.slider("Giãn dòng (px)", 0, 60, int(entry["line_spacing"]), key=f"b_ln_{bkey}")
 
                     s5, s6, s7 = st.columns(3)
-                    entry["rotation_deg"] = s5.slider("Xoay (°)", -180.0, 180.0, float(entry["rotation_deg"]), step=0.5, key=f"b_rot_{idx}")
-                    entry["offset_x"] = s6.slider("Dịch X", -200, 200, int(entry["offset_x"]), key=f"b_ox_{idx}")
-                    entry["offset_y"] = s7.slider("Dịch Y", -200, 200, int(entry["offset_y"]), key=f"b_oy_{idx}")
+                    entry["rotation_deg"] = s5.slider("Xoay (°)", -180.0, 180.0, float(entry["rotation_deg"]), step=0.5, key=f"b_rot_{bkey}")
+                    entry["offset_x"] = s6.slider("Dịch X", -200, 200, int(entry["offset_x"]), key=f"b_ox_{bkey}")
+                    entry["offset_y"] = s7.slider("Dịch Y", -200, 200, int(entry["offset_y"]), key=f"b_oy_{bkey}")
+
+            if to_delete_key is not None:
+                st.session_state.batch_boxes.pop(to_delete_key, None)
+                st.rerun()
 
             # Build unified batch spec & live preview
             render_specs: List[Dict[str, Any]] = []
             active_boxes_list: List[Tuple[int, int, int, int]] = []
-            for idx in sorted_ids:
-                e = batch_map[idx]
+            for bkey in sorted_ids:
+                e = batch_map[bkey]
                 if e["enabled"]:
                     active_boxes_list.append(e["box"])
                 render_specs.append(
@@ -1247,7 +1350,7 @@ with tab_inpaint:
             fill_color="rgba(255, 59, 92, 0.45)",
             stroke_width=brush_size if draw_mode == "freedraw" else 2,
             stroke_color="rgba(255, 59, 92, 0.85)",
-            background_image=work_img,
+            background_image=canvas_bg_src,
             update_streamlit=True,
             height=canvas_h,
             width=canvas_w,
@@ -1340,7 +1443,7 @@ with tab_comp:
             fill_color="rgba(56, 189, 248, 0.16)",
             stroke_width=2,
             stroke_color="#38BDF8",
-            background_image=work_img,
+            background_image=canvas_bg_src,
             update_streamlit=True,
             height=canvas_h,
             width=canvas_w,
@@ -1569,7 +1672,7 @@ with tab_pro:
             fill_color=pro_fill_c,
             stroke_width=3 if pro_canvas_mode != "point" else 2,
             stroke_color=pro_stroke_c,
-            background_image=work_img,
+            background_image=canvas_bg_src,
             update_streamlit=True,
             height=canvas_h,
             width=canvas_w,

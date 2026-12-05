@@ -43,9 +43,9 @@ def render_pdf_page(pdf_bytes: bytes, page_index: int, dpi: int = 200) -> Image.
 
 
 def export_image_to_png_bytes(img: Image.Image) -> bytes:
-    """Encode PIL Image as high-quality lossless PNG bytes."""
+    """Encode PIL Image as lossless PNG bytes (fast compress_level=1 for snappy UI)."""
     buf = io.BytesIO()
-    img.save(buf, format="PNG", optimize=True)
+    img.save(buf, format="PNG", compress_level=1)
     return buf.getvalue()
 
 
