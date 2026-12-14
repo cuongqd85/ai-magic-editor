@@ -1,25 +1,36 @@
-"""AI MAGIC EDITOR — Pro Local & Cloud Streamlit Web App for High-Res Image & PDF Editing."""
+"""AI MAGIC EDITOR — Pro Studio v2.0 (PDFSimpli-style AI Command + Exact PDF/CV Typography)."""
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import streamlit as st
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from core.ai_client import (
     AIClientError,
     analyze_text_region_gemini,
+    execute_visual_command_gemini,
     inpaint_with_gemini,
     inpaint_with_replicate,
+    list_available_gemini_models,
+    plan_command_on_image_gemini,
+    plan_command_on_pdf_lines_gemini,
     remove_bg_with_replicate,
     test_gemini_keys,
 )
 from core.assets_store import delete_asset, list_saved_assets, load_asset, save_asset
 from core.canvas_compat import render_canvas
+from core.command_engine import (
+    build_direct_pdf_line_op,
+    build_find_replace_ops_pdf,
+    enrich_box_from_image_or_pdf,
+    resolve_pdf_command_operations,
+)
 from core.config_store import (
     clear_keys,
     is_cloud_environment,
@@ -31,12 +42,14 @@ from core.document_io import (
     export_edited_pdf_bytes,
     export_image_to_png_bytes,
     export_image_to_single_page_pdf_bytes,
+    extract_pdf_text_lines,
     get_pdf_page_count,
     load_image_from_bytes,
     render_pdf_page,
 )
-from core.fonts import available_fonts, map_ai_family_to_font
+from core.fonts import available_fonts, map_ai_family_to_font, register_custom_font
 from core.image_ops import (
+    analyze_box_typography_cv,
     batch_render_text_items,
     blend_inpainted_region,
     composite_overlay,
@@ -62,7 +75,7 @@ from core.image_ops import (
 # Page Config & Wide Pro Studio Styling
 # ---------------------------------------------------------------------------
 st.set_page_config(
-    page_title="AI MAGIC EDITOR — Pro Studio",
+    page_title="AI MAGIC EDITOR — Pro Studio v2",
     page_icon="✨",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -73,7 +86,7 @@ st.markdown(
     <style>
     .block-container {
         max-width: 100% !important;
-        padding-top: 0.75rem !important;
+        padding-top: 0.7rem !important;
         padding-left: 1.15rem !important;
         padding-right: 1.15rem !important;
         padding-bottom: 1.8rem !important;
@@ -110,6 +123,7 @@ st.markdown(
     }
     .pill-ok { background: rgba(34,197,94,0.18); color: #86EFAC; border: 1px solid rgba(34,197,94,0.4); }
     .pill-warn { background: rgba(245,158,11,0.16); color: #FCD34D; border: 1px solid rgba(245,158,11,0.35); }
+    .pill-info { background: rgba(56,189,248,0.16); color: #7DD3FC; border: 1px solid rgba(56,189,248,0.35); }
     .focus-banner {
         background: linear-gradient(90deg, rgba(14,165,233,0.22), rgba(124,92,255,0.18));
         border: 1px solid rgba(56,189,248,0.5);
@@ -165,26 +179,40 @@ def _init_state() -> None:
         "pdf_bytes": None,
         "pdf_page_count": 0,
         "pdf_dpi": int(st.session_state.config.get("pdf_dpi", 200)),
+        "pending_dpi": None,
         "current_page": 0,
         "pages_history": {},
         "pages_redo": {},
         "pages_edited": set(),
+        "pdf_lines_cache": {},     # (page_idx, dpi) -> List[Dict]
         "canvas_version": 0,
+        "active_mode": "🤖 Ra lệnh AI (PDFSimpli)",
+        # Discovered Gemini models
+        "discovered_vision_models": [],
+        "discovered_image_models": [],
         # Workspace Zoom / Focus Crop / Before-After
         "zoom_pct": 100,
-        "focus_box": None,         # (vx1, vy1, vx2, vy2) in full image coords or None
+        "focus_box": None,
         "picking_focus": False,
         "show_compare": False,
         "compare_split": 50,
-        "compare_flash_orig": False,
-        # Tab 1: Multi-box Batch Text Edit
-        "batch_boxes": {},         # key ("c_0" / "m_1") -> dict of box params
-        "batch_raw_rects": [],     # latest list of rects from canvas
-        "manual_box_seq": 0,       # incrementing id for manual boxes
+        # Mode 0: PDFSimpli-style Command AI & Find/Replace
+        "cmd_input_text": "",
+        "cmd_plan_summary": "",
+        "cmd_plan_ops": [],
+        "cmd_plan_rev": 0,
+        "cmd_needs_visual": False,
+        "cmd_visual_prompt": "",
+        "cmd_visual_preview": None,
+        "cmd_split_pct": 50,
+        # Mode 1: Multi-box Batch Text Edit
+        "batch_boxes": {},
+        "batch_raw_rects": [],
+        "manual_box_seq": 0,
         "default_txt_font": default_font,
-        # Tab 2: Inpaint
+        # Mode 2: Inpaint
         "inpaint_preview": None,
-        # Tab 3: Composite & Assets
+        # Mode 3: Composite & Assets
         "ov_file_id": None,
         "ov_orig": None,
         "ov_processed": None,
@@ -196,7 +224,7 @@ def _init_state() -> None:
         "ov_rot": 0.0,
         "ov_opacity": 100,
         "ov_blend": "Normal (Bình thường)",
-        # Tab 4: Eyedropper & Shapes
+        # Mode 4: Eyedropper & Shapes
         "picked_hex": "#FFFFFF",
         "picked_rgb": (255, 255, 255),
         "picked_pt": None,
@@ -221,6 +249,21 @@ def _ensure_page_loaded(page_idx: int) -> Optional[Image.Image]:
     return None
 
 
+def get_current_pdf_lines() -> List[Dict[str, Any]]:
+    """Return cached native PDF text lines for the active page (empty list for images or scanned PDFs)."""
+    if st.session_state.doc_type != "pdf" or st.session_state.pdf_bytes is None:
+        return []
+    key = (st.session_state.current_page, st.session_state.pdf_dpi)
+    cache = st.session_state.pdf_lines_cache
+    if key not in cache:
+        cache[key] = extract_pdf_text_lines(
+            st.session_state.pdf_bytes,
+            st.session_state.current_page,
+            dpi=st.session_state.pdf_dpi,
+        )
+    return cache[key]
+
+
 def get_active_image() -> Optional[Image.Image]:
     if st.session_state.doc_type is None:
         return None
@@ -233,7 +276,7 @@ def get_original_image() -> Optional[Image.Image]:
     return hist[0] if hist else None
 
 
-def commit_edit(new_img: Image.Image) -> None:
+def commit_edit(new_img: Image.Image, keep_boxes: bool = False) -> None:
     p = st.session_state.current_page
     hist = st.session_state.pages_history.setdefault(p, [])
     hist.append(new_img.convert("RGB"))
@@ -241,10 +284,14 @@ def commit_edit(new_img: Image.Image) -> None:
         del hist[0]
     st.session_state.pages_redo[p] = []
     st.session_state.pages_edited.add(p)
-    st.session_state.canvas_version += 1
     st.session_state.inpaint_preview = None
-    st.session_state.batch_boxes = {}
-    st.session_state.batch_raw_rects = []
+    st.session_state.cmd_visual_preview = None
+    if not keep_boxes:
+        st.session_state.canvas_version += 1
+        st.session_state.batch_boxes = {}
+        st.session_state.batch_raw_rects = []
+        st.session_state.cmd_plan_ops = []
+        st.session_state.cmd_plan_summary = ""
 
 
 def undo_edit() -> None:
@@ -255,7 +302,9 @@ def undo_edit() -> None:
         st.session_state.pages_redo.setdefault(p, []).append(top)
         st.session_state.canvas_version += 1
         st.session_state.inpaint_preview = None
+        st.session_state.cmd_visual_preview = None
         st.session_state.batch_boxes = {}
+        st.session_state.cmd_plan_ops = []
 
 
 def redo_edit() -> None:
@@ -267,7 +316,9 @@ def redo_edit() -> None:
         st.session_state.pages_edited.add(p)
         st.session_state.canvas_version += 1
         st.session_state.inpaint_preview = None
+        st.session_state.cmd_visual_preview = None
         st.session_state.batch_boxes = {}
+        st.session_state.cmd_plan_ops = []
 
 
 def reset_page() -> None:
@@ -279,7 +330,9 @@ def reset_page() -> None:
         st.session_state.pages_edited.discard(p)
         st.session_state.canvas_version += 1
         st.session_state.inpaint_preview = None
+        st.session_state.cmd_visual_preview = None
         st.session_state.batch_boxes = {}
+        st.session_state.cmd_plan_ops = []
 
 
 def set_focus_box(box: Optional[Tuple[int, int, int, int]]) -> None:
@@ -322,40 +375,51 @@ def _crop_union_with_context(
     )
 
 
-def _new_batch_box_entry(
-    img: Image.Image,
-    box: Tuple[int, int, int, int],
-    source: str = "canvas",
-) -> Dict[str, Any]:
-    bh = max(1, box[3] - box[1])
-    est_bg = rgb_to_hex(estimate_border_color(img, box))
-    return {
-        "box": box,
-        "source": source,
-        "enabled": True,
-        "text": "",
-        "font_name": st.session_state.default_txt_font,
-        "font_size_px": max(10, min(220, int(round(bh * 0.62)))),
-        "bold": False,
-        "italic": False,
-        "text_color_hex": "#111111",
-        "bg_color_hex": est_bg,
-        "align": "left",
-        "opacity_pct": 100,
-        "rotation_deg": 0.0,
-        "offset_x": 0,
-        "offset_y": 0,
-        "line_spacing": 4,
-        "letter_spacing": 0.0,
-        "auto_fit": True,
-        "highlight_bg": False,
-        "highlight_color_hex": est_bg,
-        "highlight_pad_px": 3,
-        "bg_mode_label": "OpenCV Inpaint nền (giữ vân giấy)",
-    }
+def _draw_annotated_boxes(img: Image.Image, ops: List[Dict[str, Any]], max_width: int = 1100) -> Image.Image:
+    """Draw numbered highlight overlays over planned AI Command edit boxes."""
+    out = img.convert("RGBA").copy()
+    overlay = Image.new("RGBA", out.size, (0, 0, 0, 0))
+    d = ImageDraw.Draw(overlay)
+    for idx, op in enumerate(ops, start=1):
+        if not op.get("enabled", True):
+            continue
+        x1, y1, x2, y2 = op["box"]
+        is_erase = op.get("action") == "erase" or not str(op.get("text", "")).strip()
+        color = (239, 68, 68) if is_erase else (124, 92, 255)
+        d.rectangle([x1, y1, x2, y2], fill=(*color, 42), outline=(*color, 235), width=3)
+        tag = f"#{idx}"
+        tx = max(2, x1)
+        ty = max(2, y1 - 24)
+        d.rectangle([tx, ty, tx + 32, ty + 20], fill=(*color, 235))
+        d.text((tx + 5, ty + 3), tag, fill=(255, 255, 255, 255))
+    out.alpha_composite(overlay)
+    res = out.convert("RGB")
+    if res.width > max_width:
+        sc = max_width / res.width
+        res = res.resize((max_width, max(1, int(round(res.height * sc)))), Image.Resampling.LANCZOS)
+    return res
+
+
+BG_MODE_OPTIONS = [
+    "Xóa đúng nét chữ (Stroke Inpaint — giữ vân giấy & kẻ bảng)",
+    "OpenCV Inpaint cả khung",
+    "Tô màu nền (Fill)",
+    "Không xóa nền (dùng kèm Viền nền giữ kẻ bảng)",
+]
+
+
+def _safe_hex(val: Any, default: str = "#111111") -> str:
+    s = str(val or "").strip()
+    if len(s) == 6 and all(c in "0123456789abcdefABCDEF" for c in s):
+        return "#" + s.upper()
+    if len(s) == 7 and s.startswith("#") and all(c in "0123456789abcdefABCDEF" for c in s[1:]):
+        return s.upper()
+    return default
 
 
 def _bg_mode_label_to_key(label: str) -> str:
+    if "Stroke" in label or "nét chữ" in label:
+        return "stroke_inpaint"
     if "Inpaint" in label:
         return "inpaint"
     if "Fill" in label:
@@ -363,18 +427,179 @@ def _bg_mode_label_to_key(label: str) -> str:
     return "none"
 
 
+def _new_batch_box_entry(
+    img: Image.Image,
+    box: Tuple[int, int, int, int],
+    source: str = "canvas",
+) -> Dict[str, Any]:
+    """Create a new Batch Text entry automatically enriched with EXACT PDF native metadata
+    (if selectable PDF) or CV pixel color/size/baseline measurement (if image/scan)!
+    """
+    pdf_lines = get_current_pdf_lines() if st.session_state.doc_type == "pdf" else None
+    enriched = enrich_box_from_image_or_pdf(
+        active_img=img,
+        box=box,
+        default_font=st.session_state.default_txt_font,
+        pdf_bytes=st.session_state.pdf_bytes if st.session_state.doc_type == "pdf" else None,
+        page_index=st.session_state.current_page,
+        pdf_dpi=st.session_state.pdf_dpi,
+        cached_pdf_lines=pdf_lines,
+    )
+    est_noise = float(enriched.get("est_noise", 0.0))
+    est_blur = float(enriched.get("est_blur", 0.0))
+    is_scan = enriched.get("source") != "pdf_native" and est_noise >= 1.8
+
+    return {
+        "box": box,
+        "source": source,
+        "detect_source": enriched.get("source", "cv_pixel"),
+        "pdf_font_raw": enriched.get("pdf_font_raw", ""),
+        "enabled": True,
+        "_rev": 0,  # Bumped whenever AI/PDF/Eyedropper mutates fields -> prevents Streamlit stale widget overwrite!
+        "text": enriched.get("text", ""),
+        "font_name": enriched.get("font_name", st.session_state.default_txt_font),
+        "font_size_px": int(enriched.get("font_size_px", 20)),
+        "bold": bool(enriched.get("bold", False)),
+        "italic": bool(enriched.get("italic", False)),
+        "text_color_hex": enriched.get("text_color_hex", "#111111"),
+        "bg_color_hex": enriched.get("bg_color_hex", "#FFFFFF"),
+        "align": enriched.get("align", "left"),
+        "opacity_pct": 100,
+        "rotation_deg": float(enriched.get("rotation_deg", 0.0)),
+        "offset_x": 0,
+        "offset_y": 0,
+        "line_spacing": 4,
+        "letter_spacing": 0.0,
+        "auto_fit": False,  # Disabled by default so exact calibrated font size is never secretly shrunk!
+        "highlight_bg": False,
+        "highlight_color_hex": enriched.get("bg_color_hex", "#FFFFFF"),
+        "highlight_pad_px": 3,
+        "bg_mode_label": BG_MODE_OPTIONS[0],
+        # Precision baseline & scan realism
+        "ink_box": enriched.get("ink_box"),
+        "baseline_y": enriched.get("baseline_y"),
+        "use_exact_baseline": True,
+        "ink_blend": "multiply" if is_scan else "normal",
+        "realism_blur": est_blur if is_scan else 0.0,
+        "realism_grain": est_noise if is_scan else 0.0,
+    }
+
+
+def _apply_ai_analysis_to_entry(entry: Dict[str, Any], info: Dict[str, Any]) -> None:
+    """Apply Gemini+CV analysis into `entry` and bump `_rev` so Streamlit widgets refresh cleanly."""
+    entry["text"] = info["text"]
+    entry["font_name"] = info.get("font_name") or map_ai_family_to_font(info.get("font_family", ""))
+    entry["font_size_px"] = int(info["font_size_px"])
+    entry["bold"] = bool(info["bold"])
+    entry["italic"] = bool(info["italic"])
+    entry["text_color_hex"] = info["text_color_hex"]
+    entry["bg_color_hex"] = info["bg_color_hex"]
+    entry["highlight_color_hex"] = info["bg_color_hex"]
+    entry["align"] = info["alignment"]
+    entry["rotation_deg"] = float(info.get("rotation_deg", 0.0))
+    entry["ink_box"] = info.get("ink_box")
+    entry["baseline_y"] = info.get("baseline_y")
+    entry["detect_source"] = info.get("source", "gemini+cv")
+    est_noise = float(info.get("est_noise", 0.0))
+    est_blur = float(info.get("est_blur", 0.0))
+    if est_noise >= 1.8:
+        entry["ink_blend"] = "multiply"
+        entry["realism_blur"] = est_blur
+        entry["realism_grain"] = est_noise
+    entry["_rev"] = int(entry.get("_rev", 0)) + 1
+
+
+def _load_uploaded_document(raw_bytes: bytes, filename: str, dpi: int) -> None:
+    file_hash = hashlib.md5(raw_bytes).hexdigest()[:12]
+    doc_key = f"{filename}_{file_hash}_{dpi}"
+    st.session_state.doc_id = doc_key
+    st.session_state.doc_name = filename.rsplit(".", 1)[0]
+    st.session_state.pdf_dpi = dpi
+    st.session_state.pending_dpi = None
+    st.session_state.pages_history = {}
+    st.session_state.pages_redo = {}
+    st.session_state.pages_edited = set()
+    st.session_state.pdf_lines_cache = {}
+    st.session_state.current_page = 0
+    st.session_state.canvas_version += 1
+    st.session_state.inpaint_preview = None
+    st.session_state.cmd_plan_ops = []
+    st.session_state.cmd_plan_summary = ""
+    st.session_state.cmd_visual_preview = None
+    st.session_state.batch_boxes = {}
+    st.session_state.batch_raw_rects = []
+    st.session_state.focus_box = None
+    st.session_state.picking_focus = False
+    st.session_state.show_compare = False
+    st.session_state.ov_last_box = None
+    st.session_state.ov_last_transform = None
+
+    if filename.lower().endswith(".pdf"):
+        st.session_state.doc_type = "pdf"
+        st.session_state.pdf_bytes = raw_bytes
+        st.session_state.pdf_page_count = get_pdf_page_count(raw_bytes)
+        _ensure_page_loaded(0)
+    else:
+        st.session_state.doc_type = "image"
+        st.session_state.pdf_bytes = None
+        st.session_state.pdf_page_count = 1
+        img_loaded = load_image_from_bytes(raw_bytes)
+        st.session_state.pages_history[0] = [img_loaded]
+        st.session_state.pages_redo[0] = []
+
+
 _init_state()
+
+
+def _get_configured_app_password() -> str:
+    """Read optional `APP_PASSWORD` from st.secrets or env var (for online Cloud protection)."""
+    import os
+
+    try:
+        if "APP_PASSWORD" in st.secrets:
+            val = str(st.secrets["APP_PASSWORD"]).strip()
+            if val:
+                return val
+    except Exception:
+        pass
+    return os.environ.get("APP_PASSWORD", "").strip()
+
+
+_req_pw = _get_configured_app_password()
+if _req_pw and not st.session_state.get("_app_authenticated", False):
+    st.markdown(
+        """
+        <div class="section-card" style="max-width:440px; margin: 48px auto; padding: 24px; text-align:center;">
+            <h3>🔒 AI MAGIC EDITOR — Đăng nhập</h3>
+            <p style="color:#94A3B8; font-size:0.88rem;">Ứng dụng trực tuyến được bảo vệ bằng mật khẩu riêng.</p>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    _, pw_mid, _ = st.columns([1, 1.2, 1])
+    with pw_mid:
+        typed_pw = st.text_input("Nhập mật khẩu truy cập", type="password", key="_login_pw_input")
+        if st.button("🔓 Mở khóa ứng dụng", type="primary", width="stretch"):
+            import hmac
+
+            if hmac.compare_digest(typed_pw.strip(), _req_pw):
+                st.session_state._app_authenticated = True
+                st.rerun()
+            else:
+                st.error("Mật khẩu không đúng. Vui lòng thử lại.")
+    st.stop()
+
 cfg = st.session_state.config
 key_sources = st.session_state.key_sources
 on_cloud = is_cloud_environment()
 
 # ---------------------------------------------------------------------------
-# Sidebar — API Keys, Document Upload, Page Picker, History & Export
+# Sidebar — API Keys, Model Discovery, Upload, Page Picker, History & Export
 # ---------------------------------------------------------------------------
 with st.sidebar:
     st.markdown("## ✨ AI MAGIC EDITOR")
     env_label = "☁️ Cloud (Streamlit)" if on_cloud else "💻 Local (Windows)"
-    st.caption(f"Pro Document & Image Studio • {env_label}")
+    st.caption(f"Pro Studio v2.0 • {env_label}")
 
     active_gemini_keys = normalize_key_list(cfg.get("gemini_api_keys") or cfg.get("gemini_api_key"))
     with st.expander("🔑 Token AI / API Key", expanded=not bool(active_gemini_keys or cfg.get("replicate_api_key"))):
@@ -383,8 +608,7 @@ with st.sidebar:
 
         if gem_src == "secrets":
             st.caption(
-                f"☁️ **Gemini API Keys ({len(active_gemini_keys)} Key):** Đang lấy an toàn từ `st.secrets` "
-                "(để trống bên dưới để giữ nguyên)."
+                f"☁️ **Gemini API Keys ({len(active_gemini_keys)} Key):** Đang lấy từ `st.secrets`."
             )
         elif gem_src == "local":
             st.caption(f"💻 **Gemini API Keys ({len(active_gemini_keys)} Key):** Đã tải từ `config.local.json`.")
@@ -396,49 +620,64 @@ with st.sidebar:
             "Gemini API Key 1 (Chính)",
             value=cur_k1,
             type="password",
-            placeholder="Đang dùng từ Secrets (nhập để ghi đè)" if gem_src == "secrets" else "AQ.... hoặc AIzaSy...",
-            help="Hỗ trợ cả Google AI Studio Key mới (AQ.) và Key cũ (AIza...).",
+            placeholder="Đang dùng từ Secrets" if gem_src == "secrets" else "AQ.... hoặc AIzaSy...",
         )
         gemini_key_2 = st.text_input(
-            "Gemini API Key 2 (Dự phòng tự động)",
+            "Gemini API Key 2 (Dự phòng)",
             value=cur_k2,
             type="password",
-            placeholder="Đang dùng từ Secrets (tùy chọn)" if gem_src == "secrets" else "AQ.... (tự chuyển khi Key 1 bị 429)",
-            help="Tự động chuyển sang Key 2 nếu Key 1 hết hạn mức (429) hoặc lỗi mạng.",
+            placeholder="Tự chuyển khi Key 1 bị 429",
         )
-
-        if rep_src == "secrets":
-            st.caption("☁️ **Replicate API Key:** Đang lấy an toàn từ `st.secrets`.")
         replicate_key_in = st.text_input(
             "Replicate API Key (tùy chọn)",
             value="" if rep_src == "secrets" else cfg.get("replicate_api_key", ""),
             type="password",
-            placeholder="Đang dùng từ Secrets" if rep_src == "secrets" else "r8_...",
+            placeholder="r8_...",
         )
 
         st.markdown("**Cấu hình Model AI**")
-        gemini_vision_models = [
+        if st.button("🔄 Tải danh sách Model khả dụng từ API", width="stretch"):
+            keys_q = normalize_key_list([gemini_key_1, gemini_key_2]) or active_gemini_keys
+            if not keys_q:
+                st.warning("Hãy nhập Gemini API Key trước.")
+            else:
+                with st.spinner("Đang truy vấn Google GenAI API..."):
+                    try:
+                        v_mods, i_mods = list_available_gemini_models(keys_q)
+                        st.session_state.discovered_vision_models = v_mods
+                        st.session_state.discovered_image_models = i_mods
+                        st.success(f"Tìm thấy {len(v_mods)} model Vision & {len(i_mods)} model Image!")
+                    except AIClientError as err:
+                        st.error(str(err))
+
+        base_vision_models = [
+            "gemini-2.5-flash",
+            "gemini-2.5-pro",
             "gemini-3.5-flash",
             "gemini-3.5-flash-lite",
-            "gemini-3.6-flash",
             "gemini-3.1-flash-lite",
-            "gemini-2.5-flash",
         ]
-        cur_gv = cfg.get("gemini_vision_model", "gemini-3.5-flash")
+        gemini_vision_models = list(dict.fromkeys(st.session_state.discovered_vision_models + base_vision_models))
+        cur_gv = cfg.get("gemini_vision_model", "gemini-2.5-flash")
         if cur_gv not in gemini_vision_models:
             gemini_vision_models.insert(0, cur_gv)
-        gv_model = st.selectbox("Gemini Nhận diện chữ", gemini_vision_models, index=gemini_vision_models.index(cur_gv))
+        gv_model = st.selectbox("Gemini Nhận diện & Ra lệnh", gemini_vision_models, index=gemini_vision_models.index(cur_gv))
+        gv_custom = st.text_input("Hoặc nhập tên Model Vision tùy chỉnh", value="", placeholder="Để trống nếu dùng mục trên")
+        eff_gv_model = gv_custom.strip() or gv_model
 
-        gemini_img_models = [
+        base_img_models = [
+            "gemini-2.5-flash-image",
             "gemini-3.1-flash-image",
             "gemini-3.1-flash-lite-image",
             "gemini-3-pro-image",
-            "gemini-2.5-flash-image",
         ]
-        cur_gi = cfg.get("gemini_image_model", "gemini-3.1-flash-image")
+        gemini_img_models = list(dict.fromkeys(st.session_state.discovered_image_models + base_img_models))
+        cur_gi = cfg.get("gemini_image_model", "gemini-2.5-flash-image")
         if cur_gi not in gemini_img_models:
             gemini_img_models.insert(0, cur_gi)
         gi_model = st.selectbox("Gemini Xóa vật thể (Image)", gemini_img_models, index=gemini_img_models.index(cur_gi))
+        gi_custom = st.text_input("Hoặc nhập tên Model Image tùy chỉnh", value="", placeholder="Để trống nếu dùng mục trên")
+        eff_gi_model = gi_custom.strip() or gi_model
 
         rep_inpaint_model = st.text_input(
             "Replicate Inpainting Model",
@@ -464,8 +703,8 @@ with st.sidebar:
                 "gemini_api_keys": eff_keys,
                 "gemini_api_key": eff_keys[0] if eff_keys else "",
                 "replicate_api_key": eff_replicate,
-                "gemini_vision_model": gv_model,
-                "gemini_image_model": gi_model,
+                "gemini_vision_model": eff_gv_model,
+                "gemini_image_model": eff_gi_model,
                 "replicate_inpaint_model": rep_inpaint_model.strip() or "allenhooo/lama",
                 "replicate_rembg_model": rep_rembg_model.strip() or "lucataco/remove-bg",
                 "pdf_dpi": st.session_state.pdf_dpi,
@@ -499,8 +738,8 @@ with st.sidebar:
             if not keys_to_test:
                 st.warning("Chưa có Gemini Key nào để kiểm tra.")
             else:
-                with st.spinner(f"Đang kiểm tra {len(keys_to_test)} Gemini Key với `{gv_model}`..."):
-                    for res in test_gemini_keys(keys_to_test, model=gv_model):
+                with st.spinner(f"Đang kiểm tra {len(keys_to_test)} Gemini Key với `{eff_gv_model}`..."):
+                    for res in test_gemini_keys(keys_to_test, model=eff_gv_model):
                         if res["ok"]:
                             st.success(f"Key {res['index']} (`{res['masked']}`): {res['detail']}")
                         else:
@@ -520,44 +759,28 @@ with st.sidebar:
         "Độ phân giải đọc PDF (DPI)",
         options=[120, 150, 200, 250, 300],
         value=st.session_state.pdf_dpi,
-        help="300 DPI cho chất lượng in ấn sắc nét (~3300×2550 px cho trang A4/Letter).",
+        help="200–300 DPI cho chữ sắc nét như bản in.",
     )
-    if dpi_choice != st.session_state.pdf_dpi:
-        st.session_state.pdf_dpi = dpi_choice
 
     if uploaded is not None:
         raw_bytes = uploaded.getvalue()
         file_hash = hashlib.md5(raw_bytes).hexdigest()[:12]
-        doc_key = f"{uploaded.name}_{file_hash}_{st.session_state.pdf_dpi}"
-        if st.session_state.doc_id != doc_key:
-            st.session_state.doc_id = doc_key
-            st.session_state.doc_name = uploaded.name.rsplit(".", 1)[0]
-            st.session_state.pages_history = {}
-            st.session_state.pages_redo = {}
-            st.session_state.pages_edited = set()
-            st.session_state.current_page = 0
-            st.session_state.canvas_version += 1
-            st.session_state.inpaint_preview = None
-            st.session_state.batch_boxes = {}
-            st.session_state.batch_raw_rects = []
-            st.session_state.focus_box = None
-            st.session_state.picking_focus = False
-            st.session_state.show_compare = False
-            st.session_state.ov_last_box = None
-            st.session_state.ov_last_transform = None
+        base_doc_prefix = f"{uploaded.name}_{file_hash}_"
+        cur_doc_id = st.session_state.doc_id or ""
 
-            if uploaded.name.lower().endswith(".pdf"):
-                st.session_state.doc_type = "pdf"
-                st.session_state.pdf_bytes = raw_bytes
-                st.session_state.pdf_page_count = get_pdf_page_count(raw_bytes)
-                _ensure_page_loaded(0)
+        if not cur_doc_id.startswith(base_doc_prefix):
+            _load_uploaded_document(raw_bytes, uploaded.name, dpi_choice)
+        elif dpi_choice != st.session_state.pdf_dpi:
+            if st.session_state.pages_edited:
+                st.warning(
+                    f"⚠️ Đổi sang **{dpi_choice} DPI** sẽ tải lại PDF gốc và xóa lịch sử đang sửa."
+                )
+                if st.button(f"🔄 Xác nhận tải lại ở {dpi_choice} DPI", width="stretch"):
+                    _load_uploaded_document(raw_bytes, uploaded.name, dpi_choice)
+                    st.rerun()
             else:
-                st.session_state.doc_type = "image"
-                st.session_state.pdf_bytes = None
-                st.session_state.pdf_page_count = 1
-                img_loaded = load_image_from_bytes(raw_bytes)
-                st.session_state.pages_history[0] = [img_loaded]
-                st.session_state.pages_redo[0] = []
+                _load_uploaded_document(raw_bytes, uploaded.name, dpi_choice)
+                st.rerun()
 
     if st.session_state.doc_type == "pdf" and st.session_state.pdf_page_count > 1:
         page_num = st.number_input(
@@ -571,6 +794,8 @@ with st.sidebar:
             st.session_state.current_page = page_num - 1
             st.session_state.canvas_version += 1
             st.session_state.inpaint_preview = None
+            st.session_state.cmd_plan_ops = []
+            st.session_state.cmd_visual_preview = None
             st.session_state.batch_boxes = {}
             st.session_state.batch_raw_rects = []
             st.session_state.focus_box = None
@@ -579,6 +804,20 @@ with st.sidebar:
         if st.session_state.pages_edited:
             edited_str = ", ".join(str(p + 1) for p in sorted(st.session_state.pages_edited))
             st.caption(f"📝 Trang đã chỉnh sửa: {edited_str}")
+
+    # --- Custom Font Uploader ---
+    with st.expander("🔤 Tải lên Font chữ riêng (.ttf / .otf)", expanded=False):
+        st.caption("Nếu tài liệu dùng font đặc thù (VD: VNI-Times, UTM, SVN...), tải file `.ttf` lên để khớp 100%.")
+        f_up = st.file_uploader("Chọn file .ttf / .otf", type=["ttf", "otf", "ttc"], key="custom_font_uploader")
+        if f_up is not None:
+            if st.button("➕ Cài đặt Font này", width="stretch"):
+                try:
+                    disp_name = register_custom_font(f_up.name, f_up.getvalue())
+                    st.session_state.default_txt_font = disp_name
+                    st.success(f"Đã thêm font `{disp_name}`!")
+                    st.rerun()
+                except ValueError as err:
+                    st.error(str(err))
 
     # --- 3. History & Export ---
     active_img_sb = get_active_image()
@@ -602,12 +841,17 @@ with st.sidebar:
 
         st.divider()
         st.markdown("### 💾 Xuất file thành phẩm")
-        # Cache encoded PNG/PDF bytes per active image identity so canvas interactions stay instant!
         export_sig = (
             st.session_state.doc_id,
             p_idx,
             id(active_img_sb),
-            tuple(sorted((k, id(st.session_state.pages_history[k][-1])) for k in st.session_state.pages_edited if k in st.session_state.pages_history and st.session_state.pages_history[k])),
+            tuple(
+                sorted(
+                    (k, id(st.session_state.pages_history[k][-1]))
+                    for k in st.session_state.pages_edited
+                    if k in st.session_state.pages_history and st.session_state.pages_history[k]
+                )
+            ),
         )
         if st.session_state.get("_export_cache_sig") != export_sig:
             st.session_state._export_png_bytes = export_image_to_png_bytes(active_img_sb)
@@ -633,13 +877,11 @@ with st.sidebar:
             width="stretch",
             type="primary",
         )
-
         pdf_label = (
             "⬇️ Tải PDF hoàn chỉnh (đủ trang)"
             if (st.session_state.doc_type == "pdf" and st.session_state.pdf_bytes is not None)
             else "⬇️ Tải file PDF"
         )
-
         st.download_button(
             pdf_label,
             data=pdf_out,
@@ -656,22 +898,22 @@ gemini_keys_active = normalize_key_list(cfg.get("gemini_api_keys") or cfg.get("g
 gemini_ok = bool(gemini_keys_active)
 replicate_ok = bool(cfg.get("replicate_api_key"))
 gemini_badge_text = (
-    f"✅ Gemini API ({len(gemini_keys_active)} Keys — Tự động dự phòng)"
+    f"✅ Gemini API ({len(gemini_keys_active)} Keys)"
     if len(gemini_keys_active) > 1
     else ("✅ Gemini API sẵn sàng" if gemini_ok else "⚠️ Chưa nhập Gemini Key")
 )
 badges_html = (
     f'<span class="status-pill {"pill-ok" if gemini_ok else "pill-warn"}">{gemini_badge_text}</span>'
-    f'<span class="status-pill {"pill-ok" if replicate_ok else "pill-warn"}">'
-    f'{"✅ Replicate API sẵn sàng" if replicate_ok else "ℹ️ Replicate Key (tùy chọn)"}</span>'
+    f'<span class="status-pill {"pill-ok" if replicate_ok else "pill-info"}">'
+    f'{"✅ Replicate API sẵn sàng" if replicate_ok else "ℹ️ Replicate (tùy chọn)"}</span>'
 )
 
 st.markdown(
     f"""
     <div class="hero-banner">
         <div>
-            <p class="hero-title">✨ AI MAGIC EDITOR — PRO STUDIO</p>
-            <p class="hero-sub">Zoom 50–300% &amp; Focus Crop • Sửa chữ hàng loạt (Batch) • AI Inpainting • Hút màu/Che phủ/Vẽ hình • Thư viện Con dấu/Chữ ký</p>
+            <p class="hero-title">✨ AI MAGIC EDITOR — PRO STUDIO v2.0</p>
+            <p class="hero-sub">Ra lệnh AI kiểu PDFSimpli • Đọc chuẩn Font/Màu/Baseline PDF &amp; CV Pixel • Xóa nét chữ giữ vân giấy • AI Inpainting • Ghép Con dấu/Chữ ký</p>
         </div>
         <div>{badges_html}</div>
     </div>
@@ -686,39 +928,62 @@ if active_img is None:
     st.markdown(
         """
         <div class="section-card" style="padding: 26px; text-align: center;">
-            <h3>🚀 Bắt đầu chỉnh sửa tài liệu &amp; biểu mẫu chuyên nghiệp</h3>
-            <p style="color:#94A3B8; max-width: 720px; margin: 0 auto 12px auto;">
-                Tải lên file <b>Ảnh (PNG, JPG, WEBP)</b> hoặc <b>PDF độ phân giải cao (3300×2550 px, nhiều trang)</b> ở thanh bên trái.<br/>
-                Hỗ trợ phóng to 50–300%, Kính lúp Focus Crop từng milimet, Sửa hàng loạt nhiều ô bảng biểu và Thư viện mẫu dùng nhanh.
+            <h3>🚀 Bắt đầu chỉnh sửa tài liệu &amp; biểu mẫu chuẩn từng milimet</h3>
+            <p style="color:#94A3B8; max-width: 760px; margin: 0 auto 12px auto;">
+                Tải lên file <b>Ảnh (PNG, JPG, WEBP)</b> hoặc <b>PDF (nhiều trang, hỗ trợ đọc trực tiếp lớp chữ gốc)</b> ở thanh bên trái.<br/>
+                Chỉ cần <b>gõ lệnh tiếng Việt tự nhiên</b> (kiểu PDFSimpli) hoặc khoanh vùng để chỉnh sửa chuẩn Font, Cỡ chữ, Màu mực và Đường chân chữ (Baseline)!
             </p>
         </div>
         """,
         unsafe_allow_html=True,
     )
     c1, c2, c3, c4 = st.columns(4)
-    c1.info("**1. ✍️ Sửa chữ & Hàng loạt**\n\nKhoanh 1 hoặc 5–10 ô bảng biểu cùng lúc → AI nhận diện Font/Size/Hex → Tự động co chữ vừa ô, viền nền giữ đường kẻ bảng.")
-    c2.info("**2. 🧹 Xóa Vật thể & Chữ**\n\nCọ vẽ / Khung / Đa giác + Focus Crop chi tiết → AI Inpainting hoặc OpenCV cục bộ tái tạo nền gốc 100% sắc nét.")
-    c3.info("**3. 🖼️ Ghép & Thư viện mẫu**\n\nTách nền con dấu/chữ ký/logo 1 click, lưu vào Thư viện `saved_assets/` dùng lại nhiều lần, hòa trộn Multiply tự nhiên.")
-    c4.info("**4. 🎨 Hút màu & Che phủ**\n\nChấm hút mã màu bất kỳ (Eyedropper), tô trắng/che nhanh ô bảng biểu sai, vẽ đường thẳng, khung viền & mũi tên.")
+    c1.info("**🤖 Ra lệnh AI (PDFSimpli)**\n\nGõ lệnh tự nhiên: *\"Đổi ngày 05/12 thành 14/12, sửa tên Nguyễn Văn A thành Trần Văn B\"* → tự khớp 100% Font, Màu & Baseline!")
+    c2.info("**✍️ Sửa chữ Chuẩn xác**\n\nĐọc trực tiếp Font/Size/Hex từ PDF hoặc đo CV từ pixel thật. Xóa đúng nét chữ giữ vân giấy & kẻ bảng + hòa trộn ảnh scan.")
+    c3.info("**🧹 Xóa Vật thể (Inpaint)**\n\nCọ vẽ / Khung / Đa giác → Gemini / Replicate / OpenCV kèm tự động căn chỉnh viền ghép chống lệch nét.")
+    c4.info("**🖼️ Ghép & 🎨 Pro Tools**\n\nTách nền con dấu/chữ ký khử bóng chụp điện thoại, thư viện mẫu dùng lại, hút màu & che nhanh không tốn Token.")
     st.stop()
 
 
 img_w, img_h = active_img.size
+pdf_lines_current = get_current_pdf_lines()
+has_pdf_text_layer = len(pdf_lines_current) > 0
 
 # ---------------------------------------------------------------------------
-# Pro Workspace Toolbar: Zoom (50-300%), Focus Crop, Before/After & Clear
+# Active Mode Switcher (Executes ONLY active mode -> 4x faster on 300 DPI!)
+# ---------------------------------------------------------------------------
+MODES = [
+    "🤖 Ra lệnh AI (PDFSimpli)",
+    "✍️ Sửa chữ chuẩn xác (Batch)",
+    "🧹 Xóa vật thể (Inpaint)",
+    "🖼️ Ghép & Tách nền",
+    "🎨 Hút màu & Vẽ hình",
+]
+cur_mode = st.session_state.active_mode if st.session_state.active_mode in MODES else MODES[0]
+selected_mode = st.radio(
+    "Chế độ làm việc",
+    MODES,
+    index=MODES.index(cur_mode),
+    horizontal=True,
+    label_visibility="collapsed",
+)
+st.session_state.active_mode = selected_mode
+
+# ---------------------------------------------------------------------------
+# Workspace Toolbar: Doc Info, Zoom, Focus Crop, Before/After & Clear
 # ---------------------------------------------------------------------------
 doc_badge = (
     f"📄 PDF Trang {st.session_state.current_page + 1}/{st.session_state.pdf_page_count}"
+    + (" • 🎯 Lớp chữ gốc" if has_pdf_text_layer else " • 🖼️ PDF Scan")
     if st.session_state.doc_type == "pdf"
     else "🖼️ Ảnh"
 )
 
-tb1, tb2, tb3, tb4, tb5, tb6, tb7, tb8 = st.columns([2.2, 0.7, 0.65, 0.65, 0.65, 1.35, 1.25, 1.0])
+tb1, tb2, tb3, tb4, tb5, tb6, tb7, tb8 = st.columns([2.4, 0.65, 0.6, 0.6, 0.6, 1.3, 1.25, 0.95])
 with tb1:
     st.caption(f"{doc_badge} • **{img_w}×{img_h} px** • `{st.session_state.doc_name}`")
 with tb2:
-    if st.button("Vừa khung", width="stretch", help="Đặt Zoom về vừa màn hình (100%)"):
+    if st.button("Vừa khung", width="stretch"):
         st.session_state.zoom_pct = 100
         st.rerun()
 with tb3:
@@ -739,7 +1004,7 @@ with tb6:
             set_focus_box(None)
             st.rerun()
     else:
-        lbl_fc = "❌ Hủy chọn Focus" if st.session_state.picking_focus else "🔍 Kính lúp (Focus Crop)"
+        lbl_fc = "❌ Hủy chọn Focus" if st.session_state.picking_focus else "🔍 Kính lúp (Focus)"
         if st.button(lbl_fc, width="stretch", type="primary" if st.session_state.picking_focus else "secondary"):
             st.session_state.picking_focus = not st.session_state.picking_focus
             st.rerun()
@@ -749,7 +1014,6 @@ with tb7:
         "🌗 Đóng So sánh" if st.session_state.show_compare else "🌗 So sánh Trước/Sau",
         width="stretch",
         disabled=not has_changes,
-        help="Đối chiếu bản đã sửa với bản gốc bằng thanh kéo chia đôi.",
     ):
         st.session_state.show_compare = not st.session_state.show_compare
         st.rerun()
@@ -760,18 +1024,20 @@ with tb8:
         st.session_state.batch_raw_rects = []
         st.rerun()
 
-z_col1, z_col2 = st.columns([2.15, 1.0])
-with z_col1:
-    zoom_slider = st.slider(
-        "🔎 Mức phóng to (Zoom % — hỗ trợ cuộn ngang/dọc mượt mà trên ảnh độ phân giải cao)",
-        min_value=50,
-        max_value=300,
-        value=int(st.session_state.zoom_pct),
-        step=10,
-        format="%d%%",
-    )
-    if zoom_slider != st.session_state.zoom_pct:
-        st.session_state.zoom_pct = zoom_slider
+# Zoom slider only shown for canvas modes (keeps Command AI mode super clean!)
+if selected_mode != "🤖 Ra lệnh AI (PDFSimpli)":
+    z_col1, _ = st.columns([2.15, 1.0])
+    with z_col1:
+        zoom_slider = st.slider(
+            "🔎 Mức phóng to Canvas (Zoom %)",
+            min_value=50,
+            max_value=300,
+            value=int(st.session_state.zoom_pct),
+            step=10,
+            format="%d%%",
+        )
+        if zoom_slider != st.session_state.zoom_pct:
+            st.session_state.zoom_pct = zoom_slider
 
 # --- Optional Before / After Comparison Drawer ---
 if st.session_state.show_compare and orig_img is not None:
@@ -779,7 +1045,7 @@ if st.session_state.show_compare and orig_img is not None:
         cc1, cc2, cc3 = st.columns([2.2, 1.0, 0.8])
         with cc1:
             split_val = st.slider(
-                "Kéo thanh chia đôi màn hình Trước (Gốc) ◀━━▶ Sau (Đã sửa)",
+                "Kéo thanh chia đôi Trước (Gốc) ◀━━▶ Sau (Đã sửa)",
                 min_value=0,
                 max_value=100,
                 value=int(st.session_state.compare_split),
@@ -787,8 +1053,8 @@ if st.session_state.show_compare and orig_img is not None:
             st.session_state.compare_split = split_val
         with cc2:
             flash_mode = st.radio(
-                "Chế độ đối chiếu nhanh",
-                ["Thanh kéo chia đôi", "Xem nhanh Bản gốc", "Xem nhanh Bản đã sửa"],
+                "Chế độ đối chiếu",
+                ["Thanh kéo chia đôi", "Xem Bản gốc", "Xem Bản đã sửa"],
                 horizontal=True,
             )
         with cc3:
@@ -798,22 +1064,17 @@ if st.session_state.show_compare and orig_img is not None:
 
         cmp_orig = orig_img.crop(st.session_state.focus_box) if st.session_state.focus_box else orig_img
         cmp_curr = active_img.crop(st.session_state.focus_box) if st.session_state.focus_box else active_img
-        if flash_mode == "Xem nhanh Bản gốc":
+        if flash_mode == "Xem Bản gốc":
             st.image(cmp_orig, caption="Bản gốc ban đầu", width="stretch")
-        elif flash_mode == "Xem nhanh Bản đã sửa":
+        elif flash_mode == "Xem Bản đã sửa":
             st.image(cmp_curr, caption="Bản đã chỉnh sửa hiện tại", width="stretch")
         else:
-            split_img = make_split_comparison_image(cmp_orig, cmp_curr, split_pct=split_val, max_width=1350)
-            st.image(split_img, width="stretch")
+            st.image(make_split_comparison_image(cmp_orig, cmp_curr, split_pct=split_val, max_width=1350), width="stretch")
 
 # --- Optional Interactive Focus Crop Picker ---
 if st.session_state.picking_focus:
     with st.container(border=True):
         st.markdown("#### 🔍 Kính lúp / Cắt vùng làm việc chi tiết (Focus Crop)")
-        st.caption(
-            "Khoanh 1 vùng nhỏ trên trang giấy (ví dụ một góc bảng biểu) → vùng đó sẽ được phóng đại toàn khung hình "
-            "để bạn sửa chi tiết từng milimet, sau đó tự động ghép trả đúng tọa độ lên trang gốc."
-        )
         fc_w, fc_h = compute_canvas_size(img_w, img_h, max_width=1020, max_height=560, zoom_pct=100)
         fc_canvas = render_canvas(
             fill_color="rgba(16, 185, 129, 0.18)",
@@ -863,8 +1124,8 @@ if focus_box is not None:
         f"""
         <div class="focus-banner">
             🔎 <b>Đang ở chế độ Kính lúp (Focus Crop):</b> Vùng X={vx1}..{vx2}, Y={vy1}..{vy2}
-            (<b>{vx2 - vx1}×{vy2 - vy1} px</b> trích từ trang gốc <b>{img_w}×{img_h} px</b>) —
-            Mọi thao tác sửa/xóa/ghép sẽ tự động ghép chuẩn xác từng pixel về trang gốc!
+            (<b>{vx2 - vx1}×{vy2 - vy1} px</b> trích từ trang <b>{img_w}×{img_h} px</b>) —
+            Mọi thao tác sẽ tự động ghép chuẩn xác từng pixel về trang gốc!
         </div>
         """,
         unsafe_allow_html=True,
@@ -874,56 +1135,318 @@ else:
     viewport_offset = (0, 0)
 
 view_w, view_h = work_img.size
-# Large 68-70% workspace base dimensions scaled smoothly by Zoom (50% - 300%)
-canvas_w, canvas_h = compute_canvas_size(
-    view_w,
-    view_h,
-    max_width=1060,
-    max_height=760,
-    zoom_pct=int(st.session_state.zoom_pct),
-)
 
-# Pre-encode display-sized JPEG data URL for st_canvas background (10x faster sync on 3300x2550 pages;
-# all edits & exports still run at 100% lossless full resolution on `active_img`!)
-_bg_sig = (id(active_img), focus_box, canvas_w, canvas_h)
-if st.session_state.get("_canvas_bg_sig") != _bg_sig:
-    import base64 as _b64
 
-    _disp_img = (
-        work_img.resize((canvas_w, canvas_h), Image.Resampling.LANCZOS)
-        if (view_w != canvas_w or view_h != canvas_h)
-        else work_img
+def _get_canvas_geometry_and_bg() -> Tuple[int, int, str]:
+    cw, ch = compute_canvas_size(
+        view_w,
+        view_h,
+        max_width=1060,
+        max_height=760,
+        zoom_pct=int(st.session_state.zoom_pct),
     )
-    _jbuf = io.BytesIO()
-    _disp_img.convert("RGB").save(_jbuf, format="JPEG", quality=92)
-    st.session_state._canvas_bg_url = "data:image/jpeg;base64," + _b64.b64encode(_jbuf.getvalue()).decode("ascii")
-    st.session_state._canvas_bg_sig = _bg_sig
-canvas_bg_src = st.session_state._canvas_bg_url
-
-# ---------------------------------------------------------------------------
-# 4 Professional Operating Tabs
-# ---------------------------------------------------------------------------
-tab_text, tab_inpaint, tab_comp, tab_pro = st.tabs(
-    [
-        "✍️ Sửa chữ & Hàng loạt (Batch)",
-        "🧹 Xóa Vật thể & Chữ (Inpainting)",
-        "🖼️ Ghép ảnh, Tách nền & Thư viện",
-        "🎨 Hút màu, Che phủ & Vẽ hình",
-    ]
-)
+    bg_sig = (id(active_img), focus_box, cw, ch)
+    if st.session_state.get("_canvas_bg_sig") != bg_sig:
+        disp_img = (
+            work_img.resize((cw, ch), Image.Resampling.LANCZOS)
+            if (view_w != cw or view_h != ch)
+            else work_img
+        )
+        jbuf = io.BytesIO()
+        disp_img.convert("RGB").save(jbuf, format="JPEG", quality=92)
+        st.session_state._canvas_bg_url = "data:image/jpeg;base64," + base64.b64encode(jbuf.getvalue()).decode("ascii")
+        st.session_state._canvas_bg_sig = bg_sig
+    return cw, ch, st.session_state._canvas_bg_url
 
 
 # ===========================================================================
-# TAB 1: MULTI-BOX BATCH TEXT EDITING & ADVANCED TYPOGRAPHY
+# MODE 0: 🤖 RA LỆNH AI (PDFSIMPLI-STYLE NATURAL COMMAND + CLICK-TO-EDIT)
 # ===========================================================================
-with tab_text:
-    col_left, col_right = st.columns([2.15, 1.0], gap="medium")
+if selected_mode == "🤖 Ra lệnh AI (PDFSimpli)":
+    cmd_left, cmd_right = st.columns([1.45, 1.15], gap="medium")
+    cmd_preview_img: Optional[Image.Image] = None
+
+    with cmd_right:
+        st.markdown("#### 🤖 Ra lệnh chỉnh sửa trực tiếp (không cần khoanh khung)")
+        if has_pdf_text_layer:
+            st.success(
+                f"🎯 **PDF có lớp chữ gốc ({len(pdf_lines_current)} dòng):** AI sẽ tự gắn vào đúng dòng PDF — "
+                "giữ nguyên **100% Font, Cỡ chữ (px), Mã màu RGB & Đường chân chữ (Baseline)**!"
+            )
+        else:
+            st.info(
+                "🔍 **Chế độ Ảnh / PDF Scan:** AI tự tìm vị trí chữ cần sửa, sau đó bộ đo CV tự trích **Màu mực thật, Màu nền thật, Cỡ chữ & Baseline** từ pixel."
+            )
+
+        # Quick command suggestion pills
+        st.caption("💡 Gợi ý lệnh mẫu (bấm để điền nhanh):")
+        sp1, sp2, sp3 = st.columns(3)
+        if sp1.button("📅 Đổi ngày tháng", width="stretch"):
+            st.session_state.cmd_input_text = "Đổi ngày tháng trên tài liệu thành ngày 14/12/2026"
+            st.rerun()
+        if sp2.button("✍️ Sửa lỗi chính tả", width="stretch"):
+            st.session_state.cmd_input_text = "Kiểm tra và sửa toàn bộ lỗi chính tả tiếng Việt trên trang này, giữ nguyên định dạng."
+            st.rerun()
+        if sp3.button("🧹 Xóa dấu / làm sạch", width="stretch"):
+            st.session_state.cmd_input_text = "Xóa con dấu và làm sạch các vết bẩn mờ trên giấy, giữ nguyên toàn bộ chữ và đường kẻ bảng."
+            st.rerun()
+
+        user_cmd = st.text_area(
+            "Nhập lệnh chỉnh sửa của bạn",
+            value=st.session_state.cmd_input_text,
+            height=96,
+            placeholder=(
+                "Ví dụ:\n"
+                "- Đổi 'Nguyễn Văn A' thành 'Trần Văn B' và đổi ngày 05/12/2026 thành 14/12/2026\n"
+                "- Đổi số tiền 15.000.000 thành 18.500.000\n"
+                "- Xóa dòng ghi chú ở góc dưới bên phải"
+            ),
+        )
+        st.session_state.cmd_input_text = user_cmd
+
+        btn_c1, btn_c2 = st.columns([1.3, 1.0])
+        run_cmd_btn = btn_c1.button(
+            "✨ Thực thi Lệnh AI (Chuẩn Font & Màu)",
+            type="primary",
+            width="stretch",
+            disabled=not bool(user_cmd.strip()),
+        )
+        run_vis_btn = btn_c2.button(
+            "🎨 Chỉnh Ảnh trực tiếp (Dấu / Nền)",
+            width="stretch",
+            disabled=not bool(user_cmd.strip()),
+            help="Dùng Gemini Image Edit cho lệnh xóa con dấu, xóa watermark, làm trắng giấy scan...",
+        )
+
+        if run_cmd_btn:
+            with st.spinner("🤖 AI đang đọc tài liệu, định vị và khớp Font/Màu/Baseline..."):
+                try:
+                    if has_pdf_text_layer and st.session_state.pdf_bytes is not None:
+                        plan = plan_command_on_pdf_lines_gemini(
+                            api_key=gemini_keys_active,
+                            command=user_cmd,
+                            pdf_lines=pdf_lines_current,
+                            page_img=active_img,
+                            model=cfg.get("gemini_vision_model", "gemini-2.5-flash"),
+                        )
+                        resolved_ops = resolve_pdf_command_operations(
+                            raw_ops=plan["operations"],
+                            pdf_bytes=st.session_state.pdf_bytes,
+                            page_index=st.session_state.current_page,
+                            dpi=st.session_state.pdf_dpi,
+                            pdf_lines=pdf_lines_current,
+                            page_img=active_img,
+                        )
+                    else:
+                        plan = plan_command_on_image_gemini(
+                            api_key=gemini_keys_active,
+                            command=user_cmd,
+                            full_img=active_img,
+                            model=cfg.get("gemini_vision_model", "gemini-2.5-flash"),
+                        )
+                        resolved_ops = plan["operations"]
+
+                    st.session_state.cmd_plan_summary = plan.get("summary", "")
+                    st.session_state.cmd_plan_ops = resolved_ops
+                    st.session_state.cmd_plan_rev += 1
+                    st.session_state.cmd_needs_visual = bool(plan.get("needs_visual_ai", False))
+                    st.session_state.cmd_visual_prompt = plan.get("visual_prompt", "")
+                    st.session_state.cmd_visual_preview = None
+
+                    if not resolved_ops and plan.get("needs_visual_ai"):
+                        st.info("🎨 Lệnh này là thao tác xử lý hình ảnh/vật thể — đang tự động chuyển sang Gemini Image Edit...")
+                        vis_out, _ = execute_visual_command_gemini(
+                            api_key=gemini_keys_active,
+                            original_img=active_img,
+                            instruction=plan.get("visual_prompt") or user_cmd,
+                            model=cfg.get("gemini_image_model", "gemini-2.5-flash-image"),
+                        )
+                        st.session_state.cmd_visual_preview = vis_out
+                    elif not resolved_ops:
+                        st.warning(
+                            f"AI không tìm thấy chữ phù hợp với lệnh trên trang này. "
+                            f"Phản hồi: {plan.get('summary', '')}"
+                        )
+                    st.rerun()
+                except AIClientError as err:
+                    st.error(str(err))
+
+        if run_vis_btn:
+            with st.spinner("🎨 Gemini Image Edit đang xử lý trực tiếp lệnh hình ảnh..."):
+                try:
+                    vis_out, _ = execute_visual_command_gemini(
+                        api_key=gemini_keys_active,
+                        original_img=active_img,
+                        instruction=user_cmd,
+                        model=cfg.get("gemini_image_model", "gemini-2.5-flash-image"),
+                    )
+                    st.session_state.cmd_visual_preview = vis_out
+                    st.session_state.cmd_plan_ops = []
+                    st.session_state.cmd_plan_summary = f"Chỉnh ảnh trực tiếp: {user_cmd[:80]}"
+                    st.rerun()
+                except AIClientError as err:
+                    st.error(str(err))
+
+        # --- Zero-Token Instant Tools for Selectable PDFs (Find & Replace + Click-to-Edit) ---
+        if has_pdf_text_layer and st.session_state.pdf_bytes is not None:
+            st.divider()
+            with st.expander("⚡ Tìm & Thay thế nhanh / Sửa trực tiếp dòng PDF (0 Token AI — Miễn phí)", expanded=not bool(st.session_state.cmd_plan_ops)):
+                fr1, fr2, fr3 = st.columns([1.2, 1.2, 0.9])
+                find_q = fr1.text_input("Tìm chữ", placeholder="VD: 05/12/2026", key="pdf_find_q")
+                repl_q = fr2.text_input("Thay bằng", placeholder="VD: 14/12/2026", key="pdf_repl_q")
+                if fr3.button("🔎 Tìm & Tạo xem trước", width="stretch", disabled=not bool(find_q.strip())):
+                    ops_fr = build_find_replace_ops_pdf(
+                        pdf_bytes=st.session_state.pdf_bytes,
+                        page_index=st.session_state.current_page,
+                        dpi=st.session_state.pdf_dpi,
+                        query=find_q,
+                        replacement=repl_q,
+                        pdf_lines=pdf_lines_current,
+                        page_img=active_img,
+                    )
+                    if not ops_fr:
+                        st.warning(f"Không tìm thấy `{find_q}` trên trang PDF này.")
+                    else:
+                        st.session_state.cmd_plan_ops = ops_fr
+                        st.session_state.cmd_plan_rev += 1
+                        st.session_state.cmd_plan_summary = f"Tìm thấy {len(ops_fr)} vị trí '{find_q}' → '{repl_q}'"
+                        st.session_state.cmd_visual_preview = None
+                        st.rerun()
+
+                st.caption("Hoặc chọn nhanh bất kỳ dòng chữ nào trên trang PDF để sửa tức thì:")
+                filter_line = st.text_input("Lọc danh sách dòng chữ", placeholder="Gõ vài chữ để lọc nhanh...", key="pdf_line_filter")
+                filtered_lines = [
+                    ln for ln in pdf_lines_current
+                    if not filter_line.strip() or filter_line.strip().lower() in ln["text"].lower()
+                ]
+                if filtered_lines:
+                    line_options = {
+                        f"#{ln['id'] + 1} | {ln['text'][:52]} ({ln['font_name'].split('(')[0].strip()}, {ln['font_size_px']}px, {ln['text_color_hex']})": ln
+                        for ln in filtered_lines[:80]
+                    }
+                    chosen_lbl = st.selectbox("Chọn dòng cần sửa", list(line_options.keys()), key="pdf_direct_sel")
+                    chosen_ln = line_options[chosen_lbl]
+                    dc1, dc2 = st.columns([2.2, 0.9])
+                    direct_new_txt = dc1.text_input(
+                        "Nội dung mới cho dòng này (để trống = xóa dòng)",
+                        value=chosen_ln["text"],
+                        key=f"pdf_direct_txt_{chosen_ln['id']}",
+                    )
+                    if dc2.button("➕ Đưa vào Xem trước", width="stretch"):
+                        new_op = build_direct_pdf_line_op(chosen_ln, direct_new_txt, active_img)
+                        st.session_state.cmd_plan_ops = list(st.session_state.cmd_plan_ops) + [new_op]
+                        st.session_state.cmd_plan_rev += 1
+                        st.session_state.cmd_plan_summary = f"Đã thêm thao tác sửa dòng #{chosen_ln['id'] + 1}"
+                        st.session_state.cmd_visual_preview = None
+                        st.rerun()
+
+        # --- Planned Operations Review & Quick Fine-Tune ---
+        plan_ops: List[Dict[str, Any]] = st.session_state.cmd_plan_ops
+        rev_tag = st.session_state.cmd_plan_rev
+        fonts_list = available_fonts()
+
+        if plan_ops:
+            st.divider()
+            st.markdown(f"#### 📋 Kế hoạch chỉnh sửa ({len(plan_ops)} thao tác)")
+            if st.session_state.cmd_plan_summary:
+                st.caption(f"📝 {st.session_state.cmd_plan_summary}")
+
+            for i, op in enumerate(plan_ops):
+                tag_act = "🧹 XÓA" if (op.get("action") == "erase" or not str(op.get("text", "")).strip()) else "✍️ SỬA"
+                old_s = str(op.get("old_text", ""))[:26]
+                new_s = str(op.get("text", ""))[:26]
+                with st.expander(f"#{i + 1} [{tag_act}] `{old_s}` → `{new_s or '(xóa)'}`", expanded=(len(plan_ops) <= 3)):
+                    oc1, oc2, oc3 = st.columns([1.0, 1.2, 1.0])
+                    op["enabled"] = oc1.checkbox("Áp dụng", value=bool(op.get("enabled", True)), key=f"cmd_en_{i}_{rev_tag}")
+                    op["text_color_hex"] = oc2.color_picker("Màu mực", value=_safe_hex(op.get("text_color_hex"), "#111111"), key=f"cmd_tc_{i}_{rev_tag}")
+                    op["font_size_px"] = oc3.number_input("Cỡ (px)", 6, 260, int(op.get("font_size_px", 20)), key=f"cmd_sz_{i}_{rev_tag}")
+
+                    op["text"] = st.text_input("Chữ mới (để trống = xóa)", value=str(op.get("text", "")), key=f"cmd_tx_{i}_{rev_tag}")
+
+                    of1, of2, of3, of4 = st.columns([1.8, 0.7, 0.7, 0.9])
+                    cur_f = op.get("font_name") if op.get("font_name") in fonts_list else fonts_list[0]
+                    op["font_name"] = of1.selectbox("Font", fonts_list, index=fonts_list.index(cur_f), key=f"cmd_fn_{i}_{rev_tag}")
+                    op["bold"] = of2.checkbox("Đậm", value=bool(op.get("bold", False)), key=f"cmd_b_{i}_{rev_tag}")
+                    op["italic"] = of3.checkbox("Nghiêng", value=bool(op.get("italic", False)), key=f"cmd_it_{i}_{rev_tag}")
+                    op["offset_y"] = of4.number_input("Dịch Y", -60, 60, int(op.get("offset_y", 0)), key=f"cmd_oy_{i}_{rev_tag}")
+
+                    if op.get("reason"):
+                        st.caption(f"💬 {op['reason']} • Nguồn khớp: `{op.get('source', 'cv')}`")
+
+            # Live Preview Rendering
+            cmd_preview_img = batch_render_text_items(active_img, plan_ops)
+            ap1, ap2 = st.columns([1.6, 1.0])
+            enabled_ops = [o for o in plan_ops if o.get("enabled", True)]
+            if ap1.button(f"✅ Áp dụng {len(enabled_ops)} thao tác vào tài liệu", type="primary", width="stretch", disabled=not enabled_ops):
+                commit_edit(cmd_preview_img)
+                st.success(f"Đã áp dụng {len(enabled_ops)} thay đổi chuẩn Font & Màu!")
+                st.rerun()
+            if ap2.button("🗑️ Hủy kế hoạch", width="stretch"):
+                st.session_state.cmd_plan_ops = []
+                st.session_state.cmd_plan_summary = ""
+                st.rerun()
+        elif st.session_state.cmd_visual_preview is not None:
+            st.divider()
+            ap1, ap2 = st.columns(2)
+            if ap1.button("✅ Áp dụng kết quả Chỉnh Ảnh", type="primary", width="stretch"):
+                commit_edit(st.session_state.cmd_visual_preview)
+                st.success("Đã áp dụng lệnh chỉnh ảnh!")
+                st.rerun()
+            if ap2.button("❌ Hủy xem trước", width="stretch"):
+                st.session_state.cmd_visual_preview = None
+                st.rerun()
+
+    with cmd_left:
+        if st.session_state.cmd_plan_ops:
+            enabled_ops = [o for o in st.session_state.cmd_plan_ops if o.get("enabled", True)]
+            if cmd_preview_img is None:
+                cmd_preview_img = batch_render_text_items(active_img, st.session_state.cmd_plan_ops)
+            view_choice = st.radio(
+                "Chế độ xem kết quả",
+                ["👁️ Bản sau khi sửa", "🌗 Chia đôi Trước/Sau", "🎯 Vị trí khung sửa"],
+                horizontal=True,
+                key="cmd_view_mode",
+            )
+            if view_choice == "🌗 Chia đôi Trước/Sau":
+                sp = st.slider("Kéo so sánh Trước ◀━━▶ Sau", 0, 100, int(st.session_state.cmd_split_pct), key="cmd_sp_sl")
+                st.session_state.cmd_split_pct = sp
+                st.image(make_split_comparison_image(active_img, cmd_preview_img, split_pct=sp, max_width=1150), width="stretch")
+            elif view_choice == "🎯 Vị trí khung sửa":
+                st.image(_draw_annotated_boxes(active_img, st.session_state.cmd_plan_ops, max_width=1150), width="stretch")
+            else:
+                st.image(cmd_preview_img, caption="Xem trước bản sau khi sửa", width="stretch")
+
+            if enabled_ops:
+                st.markdown("**🔍 Phóng đại cận cảnh vùng thay đổi (Trước → Sau)**")
+                boxes_changed = [o["box"] for o in enabled_ops]
+                zc1, zc2 = st.columns(2)
+                zc1.image(_crop_union_with_context(active_img, boxes_changed, pad=44), caption="Trước (Gốc)", width="stretch")
+                zc2.image(_crop_union_with_context(cmd_preview_img, boxes_changed, pad=44), caption="Sau (Đã sửa)", width="stretch")
+
+        elif st.session_state.cmd_visual_preview is not None:
+            st.markdown("#### 👁️ So sánh Trước / Sau (Lệnh Ảnh trực tiếp)")
+            sp = st.slider("Kéo so sánh Trước ◀━━▶ Sau", 0, 100, 50, key="cmd_vis_sp")
+            st.image(
+                make_split_comparison_image(active_img, st.session_state.cmd_visual_preview, split_pct=sp, max_width=1150),
+                width="stretch",
+            )
+        else:
+            st.markdown("#### 📄 Tài liệu hiện tại")
+            st.image(work_img, width="stretch")
+
+
+# ===========================================================================
+# MODE 1: ✍️ MULTI-BOX BATCH TEXT EDITING (PDF NATIVE + CV EXACT + REALISM)
+# ===========================================================================
+elif selected_mode == "✍️ Sửa chữ chuẩn xác (Batch)":
+    canvas_w, canvas_h, canvas_bg_src = _get_canvas_geometry_and_bg()
+    col_left, col_right = st.columns([2.05, 1.05], gap="medium")
 
     with col_left:
-        st.markdown("#### 1️⃣ Khoanh 1 hoặc nhiều vùng chữ (hỗ trợ sửa 5–10 ô bảng biểu cùng lúc)")
+        st.markdown("#### 1️⃣ Khoanh 1 hoặc nhiều vùng chữ (tự động đọc Font/Màu/Baseline)")
         st.caption(
-            "Kéo chuột vẽ liên tiếp nhiều khung chữ nhật trên các ô muốn sửa. "
-            "Bật nút Edit trên thanh công cụ canvas để di chuyển/chỉnh lại khung; cuộn ngang/dọc khi Zoom > 100%."
+            "Vẽ khung chữ nhật trên các vùng muốn sửa. Với PDF gốc sẽ đọc **100% Font/Cỡ/Màu/Baseline tức thì**; "
+            "với Ảnh/Scan sẽ tự đo **Màu mực thật & Baseline từ pixel**."
         )
         canvas_txt_key = f"canvas_text_{st.session_state.canvas_version}_{st.session_state.current_page}_{focus_box}"
         canvas_txt = render_canvas(
@@ -951,7 +1474,6 @@ with tab_text:
             full_size=(img_w, img_h),
         )
 
-        # Synchronize canvas rectangles ("c_*") while preserving manual boxes ("m_*")
         existing_map: Dict[str, Dict[str, Any]] = dict(st.session_state.batch_boxes)
         manual_entries = {k: v for k, v in existing_map.items() if str(k).startswith("m_")}
 
@@ -963,13 +1485,12 @@ with tab_text:
                 if ckey in existing_map:
                     entry = dict(existing_map[ckey])
                     if entry["box"] != rect:
-                        entry["box"] = rect
-                        bh_new = max(1, rect[3] - rect[1])
-                        if not entry["text"]:
-                            entry["font_size_px"] = max(10, min(220, int(round(bh_new * 0.62))))
-                            est_bg = rgb_to_hex(estimate_border_color(active_img, rect))
-                            entry["bg_color_hex"] = est_bg
-                            entry["highlight_color_hex"] = est_bg
+                        # Box moved/resized -> re-enrich cleanly and bump _rev!
+                        refreshed = _new_batch_box_entry(active_img, rect, source="canvas")
+                        if entry["text"] and not refreshed["text"]:
+                            refreshed["text"] = entry["text"]
+                        refreshed["_rev"] = int(entry.get("_rev", 0)) + 1
+                        entry = refreshed
                     canvas_entries[ckey] = entry
                 else:
                     canvas_entries[ckey] = _new_batch_box_entry(active_img, rect, source="canvas")
@@ -980,25 +1501,14 @@ with tab_text:
                 st.session_state.batch_raw_rects = []
                 st.session_state.batch_boxes = manual_entries
 
-        # Action bar right below Tab 1 canvas: force sync + zero-stuck manual text box creator
         act_c1, act_c2, act_c3 = st.columns([1.15, 1.35, 1.5])
-        if act_c1.button(
-            "🔄 Cập nhật khung vừa vẽ",
-            width="stretch",
-            help="Ép đồng bộ ngay toàn bộ khung chữ nhật vừa vẽ trên canvas sang cột bên phải.",
-        ):
+        if act_c1.button("🔄 Cập nhật khung vừa vẽ", width="stretch"):
             st.rerun()
 
-        if act_c2.button(
-            "➕ Thêm ô nhập chữ thủ công",
-            width="stretch",
-            type="secondary",
-            help="Tạo ngay một ô nhập chữ mới bên cột phải kèm thanh trượt chỉnh tọa độ X, Y, Rộng, Cao.",
-        ):
+        if act_c2.button("➕ Thêm ô nhập chữ thủ công", width="stretch"):
             st.session_state.manual_box_seq += 1
             m_idx = st.session_state.manual_box_seq
             mkey = f"m_{m_idx}"
-            # Place comfortably near center of current view (or Focus Crop)
             def_w = max(80, min(420, int(view_w * 0.35)))
             def_h = max(36, min(110, int(view_h * 0.1)))
             mx1 = max(0, min(img_w - def_w, viewport_offset[0] + (view_w - def_w) // 2))
@@ -1011,9 +1521,9 @@ with tab_text:
             c_cnt = len(drawn_rects)
             m_cnt = len([k for k in st.session_state.batch_boxes if str(k).startswith("m_")])
             if c_cnt > 0 or m_cnt > 0:
-                st.caption(f"✅ Đã nhận **{c_cnt}** khung từ canvas • **{m_cnt}** ô thủ công")
+                st.caption(f"✅ Đã nhận **{c_cnt}** khung canvas • **{m_cnt}** ô thủ công")
             else:
-                st.caption("ℹ️ Vẽ khung tím trên ảnh hoặc bấm **➕ Thêm ô nhập chữ thủ công**")
+                st.caption("ℹ️ Vẽ khung tím lên chữ cũ hoặc bấm **➕ Thêm ô thủ công**")
 
     with col_right:
         batch_map: Dict[str, Dict[str, Any]] = st.session_state.batch_boxes
@@ -1022,9 +1532,11 @@ with tab_text:
 
         if n_boxes == 0:
             st.info(
-                "👈 Vẽ **1 hoặc nhiều khung chữ nhật** lên ảnh bên trái, hoặc bấm **➕ Thêm ô nhập chữ thủ công**.\n\n"
-                "💡 *Mẹo xử lý bảng biểu 3300×2550 px:* Bấm **150% / 200%** hoặc **🔍 Kính lúp (Focus Crop)** "
-                "để soi rõ từng ô nhỏ, rồi vẽ nhiều khung để sửa hàng loạt chỉ trong 1 lần bấm!"
+                "👈 Vẽ **1 hoặc nhiều khung chữ nhật** lên chữ cần sửa bên trái.\n\n"
+                "✨ **Mới ở v2.0:**\n"
+                "- **PDF gốc:** Tự đọc chuẩn 100% Font, Cỡ, Màu & Baseline ngay khi vẽ khung (0 Token).\n"
+                "- **Ảnh/Scan:** Tự đo Màu mực thật & Baseline bằng CV + Gemini Vision OCR.\n"
+                "- **Xóa đúng nét chữ:** Bảo toàn vân giấy và đường kẻ bảng!"
             )
         else:
             def _box_sort_key(k: str) -> Tuple[int, int]:
@@ -1033,15 +1545,14 @@ with tab_text:
 
             sorted_ids = sorted(batch_map.keys(), key=_box_sort_key)
 
-            # Batch top actions
             ba1, ba2 = st.columns(2)
             if ba1.button(
-                f"🔍 AI Nhận diện tất cả ({n_boxes} ô)",
+                f"🔍 AI + CV Nhận diện tất cả ({n_boxes} ô)",
                 type="primary",
                 width="stretch",
-                help="Dùng Gemini Vision tự động đọc chữ cũ, đoán Font, Size (px) & Màu sắc cho toàn bộ các ô đã khoanh.",
+                help="Dùng Gemini Vision đọc chữ/Font + CV đo chuẩn Màu mực, Cỡ chữ & Baseline cho toàn bộ các ô.",
             ):
-                prog = st.progress(0.0, text="Đang phân tích các ô bằng Gemini Vision...")
+                prog = st.progress(0.0, text="Đang phân tích các ô bằng Gemini Vision + CV...")
                 fb_used = False
                 try:
                     for i, bkey in enumerate(sorted_ids):
@@ -1050,24 +1561,14 @@ with tab_text:
                             api_key=gemini_keys_active,
                             full_img=active_img,
                             box=entry["box"],
-                            model=cfg.get("gemini_vision_model", "gemini-3.5-flash"),
+                            model=cfg.get("gemini_vision_model", "gemini-2.5-flash"),
                         )
-                        entry["text"] = info["text"]
-                        entry["font_name"] = map_ai_family_to_font(info["font_family"])
-                        entry["font_size_px"] = info["font_size_px"]
-                        entry["bold"] = info["bold"]
-                        entry["italic"] = info["italic"]
-                        entry["text_color_hex"] = info["text_color_hex"]
-                        entry["bg_color_hex"] = info["bg_color_hex"]
-                        entry["highlight_color_hex"] = info["bg_color_hex"]
-                        entry["align"] = info["alignment"]
-                        entry["rotation_deg"] = info["rotation_deg"]
+                        _apply_ai_analysis_to_entry(entry, info)
                         if (info.get("_meta") or {}).get("fallback_triggered"):
                             fb_used = True
                         prog.progress((i + 1) / n_boxes, text=f"Đã phân tích xong ô #{i + 1}/{n_boxes}")
                     prog.empty()
-                    extra = " (⚡ Tự động dùng Key dự phòng)" if fb_used else ""
-                    st.success(f"Đã nhận diện xong {n_boxes} ô{extra}!")
+                    st.rerun()
                 except AIClientError as err:
                     prog.empty()
                     st.error(str(err))
@@ -1076,7 +1577,6 @@ with tab_text:
                 "🔎 Focus Crop quanh vùng chọn",
                 width="stretch",
                 disabled=(focus_box is not None),
-                help="Phóng đại khu vực chứa các khung đang chọn lên toàn màn hình.",
             ):
                 all_b = [batch_map[k]["box"] for k in sorted_ids]
                 pad_fc = 140
@@ -1088,51 +1588,50 @@ with tab_text:
                 st.rerun()
 
             fonts_list = available_fonts()
-            bg_mode_opts = [
-                "OpenCV Inpaint nền (giữ vân giấy)",
-                "Tô màu nền (Fill)",
-                "Không xóa nền (dùng kèm Viền nền giữ kẻ bảng)",
-            ]
             align_opts = ["left", "center", "right"]
             align_labels = {"left": "Trái", "center": "Giữa", "right": "Phải"}
 
-            # Per-box cards
             to_delete_key: Optional[str] = None
             for display_num, bkey in enumerate(sorted_ids, start=1):
                 entry = batch_map[bkey]
+                rev = int(entry.get("_rev", 0))
+                w_sfx = f"{bkey}_r{rev}"
                 is_manual = entry.get("source") == "manual" or str(bkey).startswith("m_")
                 bx1, by1, bx2, by2 = entry["box"]
-                tag_src = " [Thủ công]" if is_manual else ""
-                preview_lbl = (entry["text"].strip().replace("\n", " ")[:22] + "…") if len(entry["text"].strip()) > 22 else (entry["text"].strip() or "Chưa nhập chữ")
+                src_badge = (
+                    "🎯 PDF gốc"
+                    if entry.get("detect_source") == "pdf_native"
+                    else ("🤖 AI+CV" if entry.get("detect_source") == "gemini+cv" else "📐 CV Pixel")
+                )
+                preview_lbl = (
+                    (entry["text"].strip().replace("\n", " ")[:20] + "…")
+                    if len(entry["text"].strip()) > 20
+                    else (entry["text"].strip() or "Chưa nhập chữ")
+                )
                 expanded_default = (bkey == sorted_ids[-1]) or (n_boxes <= 2)
 
-                with st.expander(f"📌 Ô #{display_num}{tag_src} ({bx2 - bx1}×{by2 - by1} px) — {preview_lbl}", expanded=expanded_default):
-                    head_c1, head_c2, head_c3 = st.columns([1.2, 1.1, 1.1])
-                    entry["enabled"] = head_c1.checkbox("Áp dụng ô này", value=entry["enabled"], key=f"b_en_{bkey}")
-                    if head_c2.button("🔍 AI đọc ô", key=f"b_ocr_{bkey}", width="stretch"):
+                with st.expander(f"📌 Ô #{display_num} [{src_badge}] — {preview_lbl}", expanded=expanded_default):
+                    if entry.get("pdf_font_raw"):
+                        st.caption(f"Font gốc PDF: `{entry['pdf_font_raw']}` → `{entry['font_name']}` • Màu `{entry['text_color_hex']}` • Cỡ `{entry['font_size_px']}px`")
+
+                    head_c1, head_c2, head_c3 = st.columns([1.1, 1.15, 1.15])
+                    entry["enabled"] = head_c1.checkbox("Áp dụng", value=entry["enabled"], key=f"b_en_{w_sfx}")
+
+                    if head_c2.button("🔍 AI+CV đọc ô", key=f"b_ocr_{w_sfx}", width="stretch"):
                         with st.spinner(f"Đang phân tích ô #{display_num}..."):
                             try:
                                 info = analyze_text_region_gemini(
                                     api_key=gemini_keys_active,
                                     full_img=active_img,
                                     box=entry["box"],
-                                    model=cfg.get("gemini_vision_model", "gemini-3.5-flash"),
+                                    model=cfg.get("gemini_vision_model", "gemini-2.5-flash"),
                                 )
-                                entry["text"] = info["text"]
-                                entry["font_name"] = map_ai_family_to_font(info["font_family"])
-                                entry["font_size_px"] = info["font_size_px"]
-                                entry["bold"] = info["bold"]
-                                entry["italic"] = info["italic"]
-                                entry["text_color_hex"] = info["text_color_hex"]
-                                entry["bg_color_hex"] = info["bg_color_hex"]
-                                entry["highlight_color_hex"] = info["bg_color_hex"]
-                                entry["align"] = info["alignment"]
-                                entry["rotation_deg"] = info["rotation_deg"]
+                                _apply_ai_analysis_to_entry(entry, info)
                                 st.rerun()
                             except AIClientError as err:
                                 st.error(str(err))
 
-                    if head_c3.button("✨ AI xóa nền ô", key=f"b_aiwipe_{bkey}", width="stretch"):
+                    if head_c3.button("✨ AI xóa nền ô", key=f"b_aiwipe_{w_sfx}", width="stretch", help="Xóa sạch chữ cũ bằng AI mà vẫn giữ nguyên các ô khác!"):
                         box_mask = create_rect_mask(img_w, img_h, entry["box"], expand_px=3)
                         with st.spinner("AI đang xóa chữ cũ..."):
                             try:
@@ -1142,7 +1641,7 @@ with tab_text:
                                         original_img=active_img,
                                         mask_img=box_mask,
                                         custom_prompt="Erase text inside marked area and restore clean paper texture without damaging table lines.",
-                                        model=cfg.get("gemini_image_model", "gemini-3.1-flash-image"),
+                                        model=cfg.get("gemini_image_model", "gemini-2.5-flash-image"),
                                     )
                                 elif cfg.get("replicate_api_key"):
                                     cleaned = inpaint_with_replicate(
@@ -1153,24 +1652,26 @@ with tab_text:
                                     )
                                 else:
                                     raise AIClientError("Cần Gemini hoặc Replicate Key để AI xóa nền.")
-                                commit_edit(cleaned)
+                                # Keep all remaining boxes intact! Switch only this box to 'none' bg_mode
+                                entry["bg_mode_label"] = BG_MODE_OPTIONS[3]
+                                entry["_rev"] = rev + 1
+                                commit_edit(cleaned, keep_boxes=True)
                                 st.rerun()
                             except AIClientError as err:
                                 st.error(str(err))
 
-                    # Manual coordinate sliders (always shown for manual boxes, optional for canvas boxes)
                     if is_manual:
                         mc1, mc2 = st.columns(2)
-                        new_x = mc1.slider("Tọa độ X (px)", 0, max(1, img_w - 10), bx1, key=f"b_mx_{bkey}")
-                        new_y = mc2.slider("Tọa độ Y (px)", 0, max(1, img_h - 10), by1, key=f"b_my_{bkey}")
+                        new_x = mc1.slider("Tọa độ X (px)", 0, max(1, img_w - 10), bx1, key=f"b_mx_{w_sfx}")
+                        new_y = mc2.slider("Tọa độ Y (px)", 0, max(1, img_h - 10), by1, key=f"b_my_{w_sfx}")
                         mc3, mc4 = st.columns(2)
                         cur_bw = max(12, bx2 - bx1)
                         cur_bh = max(12, by2 - by1)
-                        new_w = mc3.slider("Chiều rộng (px)", 12, max(20, img_w - new_x), min(cur_bw, max(20, img_w - new_x)), key=f"b_mw_{bkey}")
-                        new_h = mc4.slider("Chiều cao (px)", 12, max(20, img_h - new_y), min(cur_bh, max(20, img_h - new_y)), key=f"b_mh_{bkey}")
+                        new_w = mc3.slider("Chiều rộng (px)", 12, max(20, img_w - new_x), min(cur_bw, max(20, img_w - new_x)), key=f"b_mw_{w_sfx}")
+                        new_h = mc4.slider("Chiều cao (px)", 12, max(20, img_h - new_y), min(cur_bh, max(20, img_h - new_y)), key=f"b_mh_{w_sfx}")
                         entry["box"] = (new_x, new_y, min(img_w, new_x + new_w), min(img_h, new_y + new_h))
                         bx1, by1, bx2, by2 = entry["box"]
-                        if st.button("🗑️ Xóa ô thủ công này", key=f"b_del_{bkey}", width="stretch"):
+                        if st.button("🗑️ Xóa ô thủ công này", key=f"b_del_{w_sfx}", width="stretch"):
                             to_delete_key = bkey
 
                     st.image(active_img.crop(entry["box"]), width=min(280, max(120, bx2 - bx1)))
@@ -1178,14 +1679,14 @@ with tab_text:
                     entry["text"] = st.text_area(
                         "Nội dung chữ mới",
                         value=entry["text"],
-                        height=66,
-                        key=f"b_txt_{bkey}",
+                        height=64,
+                        key=f"b_txt_{w_sfx}",
                         placeholder="Nhập chữ Tiếng Việt thay thế...",
                     )
 
-                    r1c1, r1c2 = st.columns([1.8, 1.0])
+                    r1c1, r1c2 = st.columns([1.85, 1.0])
                     cur_f = entry["font_name"] if entry["font_name"] in fonts_list else fonts_list[0]
-                    entry["font_name"] = r1c1.selectbox("Font chữ", fonts_list, index=fonts_list.index(cur_f), key=f"b_font_{bkey}")
+                    entry["font_name"] = r1c1.selectbox("Font chữ", fonts_list, index=fonts_list.index(cur_f), key=f"b_font_{w_sfx}")
                     st.session_state.default_txt_font = entry["font_name"]
 
                     cur_al = entry["align"] if entry["align"] in align_opts else "left"
@@ -1194,78 +1695,122 @@ with tab_text:
                         align_opts,
                         index=align_opts.index(cur_al),
                         format_func=lambda a: align_labels[a],
-                        key=f"b_align_{bkey}",
+                        key=f"b_align_{w_sfx}",
                     )
 
                     r2c1, r2c2, r2c3, r2c4 = st.columns([1, 1, 1, 1])
-                    entry["bold"] = r2c1.checkbox("Đậm (B)", value=entry["bold"], key=f"b_b_{bkey}")
-                    entry["italic"] = r2c2.checkbox("Nghiêng", value=entry["italic"], key=f"b_i_{bkey}")
-                    entry["text_color_hex"] = r2c3.color_picker("Màu chữ", value=entry["text_color_hex"], key=f"b_tc_{bkey}")
-                    entry["bg_color_hex"] = r2c4.color_picker("Màu nền", value=entry["bg_color_hex"], key=f"b_bgc_{bkey}")
+                    entry["bold"] = r2c1.checkbox("Đậm (B)", value=entry["bold"], key=f"b_b_{w_sfx}")
+                    entry["italic"] = r2c2.checkbox("Nghiêng", value=entry["italic"], key=f"b_i_{w_sfx}")
+                    entry["text_color_hex"] = r2c3.color_picker("Màu chữ", value=_safe_hex(entry["text_color_hex"], "#111111"), key=f"b_tc_{w_sfx}")
+                    entry["bg_color_hex"] = r2c4.color_picker("Màu nền", value=_safe_hex(entry["bg_color_hex"], "#FFFFFF"), key=f"b_bgc_{w_sfx}")
 
-                    r3c1, r3c2 = st.columns(2)
-                    entry["auto_fit"] = r3c1.checkbox(
-                        "Auto-fit vừa khung",
+                    r3c1, r3c2, r3c3 = st.columns(3)
+                    entry["use_exact_baseline"] = r3c1.checkbox(
+                        "Khớp Baseline",
+                        value=bool(entry.get("use_exact_baseline", True)),
+                        key=f"b_bl_{w_sfx}",
+                        help="Bám chính xác đường chân chữ gốc thay vì căn giữa khung khoanh.",
+                    )
+                    entry["auto_fit"] = r3c2.checkbox(
+                        "Auto-fit co chữ",
                         value=entry["auto_fit"],
-                        key=f"b_af_{bkey}",
-                        help="Tự động thu nhỏ cỡ chữ để nằm gọn bên trong khung đã khoanh.",
+                        key=f"b_af_{w_sfx}",
                     )
-                    entry["highlight_bg"] = r3c2.checkbox(
-                        "Viền nền chữ (giữ kẻ bảng)",
+                    entry["highlight_bg"] = r3c3.checkbox(
+                        "Viền nền chữ",
                         value=entry["highlight_bg"],
-                        key=f"b_hl_{bkey}",
-                        help="Tô nền gọn chỉ sau con chữ để không làm mất đường kẻ ô bảng biểu.",
+                        key=f"b_hl_{w_sfx}",
                     )
 
-                    cur_bgm = entry["bg_mode_label"] if entry["bg_mode_label"] in bg_mode_opts else bg_mode_opts[0]
-                    entry["bg_mode_label"] = st.selectbox("Xử lý nền chữ cũ", bg_mode_opts, index=bg_mode_opts.index(cur_bgm), key=f"b_bgm_{bkey}")
+                    cur_bgm = entry["bg_mode_label"] if entry["bg_mode_label"] in BG_MODE_OPTIONS else BG_MODE_OPTIONS[0]
+                    entry["bg_mode_label"] = st.selectbox("Xử lý nền chữ cũ", BG_MODE_OPTIONS, index=BG_MODE_OPTIONS.index(cur_bgm), key=f"b_bgm_{w_sfx}")
 
                     if entry["highlight_bg"]:
                         hl1, hl2 = st.columns([1, 1.5])
                         entry["highlight_color_hex"] = hl1.color_picker(
                             "Màu viền nền",
                             value=entry.get("highlight_color_hex") or entry["bg_color_hex"],
-                            key=f"b_hlc_{bkey}",
+                            key=f"b_hlc_{w_sfx}",
                         )
                         entry["highlight_pad_px"] = hl2.slider(
                             "Đệm viền nền (px)",
                             0,
                             16,
                             int(entry.get("highlight_pad_px", 3)),
-                            key=f"b_hlp_{bkey}",
+                            key=f"b_hlp_{w_sfx}",
                         )
 
                     s1, s2 = st.columns(2)
-                    entry["font_size_px"] = s1.slider("Cỡ chữ (px)", 8, 240, int(entry["font_size_px"]), key=f"b_sz_{bkey}")
-                    entry["opacity_pct"] = s2.slider("Độ mờ (%)", 5, 100, int(entry["opacity_pct"]), key=f"b_op_{bkey}")
+                    entry["font_size_px"] = s1.slider("Cỡ chữ (px)", 6, 260, int(entry["font_size_px"]), key=f"b_sz_{w_sfx}")
+                    entry["opacity_pct"] = s2.slider("Độ mờ (%)", 5, 100, int(entry["opacity_pct"]), key=f"b_op_{w_sfx}")
 
                     s3, s4 = st.columns(2)
-                    entry["letter_spacing"] = s3.slider(
-                        "Giãn cách chữ (px)",
-                        -3.0,
-                        20.0,
-                        float(entry["letter_spacing"]),
-                        step=0.5,
-                        key=f"b_ls_{bkey}",
-                    )
-                    entry["line_spacing"] = s4.slider("Giãn dòng (px)", 0, 60, int(entry["line_spacing"]), key=f"b_ln_{bkey}")
+                    entry["letter_spacing"] = s3.slider("Giãn chữ (px)", -3.0, 20.0, float(entry["letter_spacing"]), step=0.5, key=f"b_ls_{w_sfx}")
+                    entry["line_spacing"] = s4.slider("Giãn dòng (px)", 0, 60, int(entry["line_spacing"]), key=f"b_ln_{w_sfx}")
 
                     s5, s6, s7 = st.columns(3)
-                    entry["rotation_deg"] = s5.slider("Xoay (°)", -180.0, 180.0, float(entry["rotation_deg"]), step=0.5, key=f"b_rot_{bkey}")
-                    entry["offset_x"] = s6.slider("Dịch X", -200, 200, int(entry["offset_x"]), key=f"b_ox_{bkey}")
-                    entry["offset_y"] = s7.slider("Dịch Y", -200, 200, int(entry["offset_y"]), key=f"b_oy_{bkey}")
+                    entry["rotation_deg"] = s5.slider("Xoay (°)", -180.0, 180.0, float(entry["rotation_deg"]), step=0.5, key=f"b_rot_{w_sfx}")
+                    entry["offset_x"] = s6.slider("Dịch X", -200, 200, int(entry["offset_x"]), key=f"b_ox_{w_sfx}")
+                    entry["offset_y"] = s7.slider("Dịch Y", -200, 200, int(entry["offset_y"]), key=f"b_oy_{w_sfx}")
+
+                    # Scan realism & ink blend controls
+                    with st.expander("🎞️ Tiệp ảnh scan & Hòa trộn mực thật", expanded=False):
+                        sr1, sr2 = st.columns([1.2, 1.0])
+                        is_mult = sr1.checkbox(
+                            "Hòa trộn mực Multiply (lộ vân giấy)",
+                            value=(entry.get("ink_blend") == "multiply"),
+                            key=f"b_mul_{w_sfx}",
+                        )
+                        entry["ink_blend"] = "multiply" if is_mult else "normal"
+                        if sr2.button("✨ Tự đo độ scan", key=f"b_autoscan_{w_sfx}", width="stretch"):
+                            cv_r = analyze_box_typography_cv(
+                                active_img,
+                                entry["box"],
+                                known_text=entry["text"],
+                                font_name=entry["font_name"],
+                                bold=entry["bold"],
+                                italic=entry["italic"],
+                            )
+                            entry["text_color_hex"] = cv_r["text_color_hex"]
+                            entry["bg_color_hex"] = cv_r["bg_color_hex"]
+                            entry["font_size_px"] = cv_r["font_size_px"]
+                            entry["ink_box"] = cv_r["ink_box"]
+                            entry["baseline_y"] = cv_r["baseline_y"]
+                            entry["realism_blur"] = cv_r["est_blur"]
+                            entry["realism_grain"] = cv_r["est_noise"]
+                            entry["ink_blend"] = "multiply" if cv_r["est_noise"] >= 1.5 else "normal"
+                            entry["_rev"] = rev + 1
+                            st.rerun()
+
+                        sr3, sr4 = st.columns(2)
+                        entry["realism_blur"] = sr3.slider(
+                            "Làm mềm cạnh (px)",
+                            0.0,
+                            1.5,
+                            float(entry.get("realism_blur", 0.0)),
+                            step=0.05,
+                            key=f"b_rbl_{w_sfx}",
+                        )
+                        entry["realism_grain"] = sr4.slider(
+                            "Hạt nhiễu giấy",
+                            0.0,
+                            15.0,
+                            float(entry.get("realism_grain", 0.0)),
+                            step=0.5,
+                            key=f"b_rgr_{w_sfx}",
+                        )
 
             if to_delete_key is not None:
                 st.session_state.batch_boxes.pop(to_delete_key, None)
                 st.rerun()
 
-            # Build unified batch spec & live preview
             render_specs: List[Dict[str, Any]] = []
             active_boxes_list: List[Tuple[int, int, int, int]] = []
             for bkey in sorted_ids:
                 e = batch_map[bkey]
                 if e["enabled"]:
                     active_boxes_list.append(e["box"])
+                use_bl = bool(e.get("use_exact_baseline", True))
                 render_specs.append(
                     {
                         "box": e["box"],
@@ -1289,13 +1834,20 @@ with tab_text:
                         "highlight_bg": e["highlight_bg"],
                         "highlight_color_hex": e.get("highlight_color_hex") or e["bg_color_hex"],
                         "highlight_pad_px": e.get("highlight_pad_px", 3),
+                        "ink_box": e.get("ink_box") if use_bl else None,
+                        "baseline_y": e.get("baseline_y") if use_bl else None,
+                        "ink_blend": e.get("ink_blend", "normal"),
+                        "realism_blur": float(e.get("realism_blur", 0.0)),
+                        "realism_grain": float(e.get("realism_grain", 0.0)),
                     }
                 )
 
             preview_batch_img = batch_render_text_items(active_img, render_specs)
             if active_boxes_list:
-                st.markdown("**👁️ Xem trước trực tiếp (Toàn bộ các ô đang sửa)**")
-                st.image(_crop_union_with_context(preview_batch_img, active_boxes_list, pad=44), width="stretch")
+                st.markdown("**👁️ Xem trước trực tiếp (So sánh cận cảnh)**")
+                pv1, pv2 = st.columns(2)
+                pv1.image(_crop_union_with_context(active_img, active_boxes_list, pad=36), caption="Trước", width="stretch")
+                pv2.image(_crop_union_with_context(preview_batch_img, active_boxes_list, pad=36), caption="Sau", width="stretch")
 
             enabled_cnt = len(active_boxes_list)
             if st.button(
@@ -1310,16 +1862,17 @@ with tab_text:
 
 
 # ===========================================================================
-# TAB 2: OBJECT & TEXT REMOVAL (AI INPAINTING + FOCUS CROP SUPPORT)
+# MODE 2: 🧹 OBJECT & TEXT REMOVAL (AI INPAINTING + SEAM ALIGNMENT)
 # ===========================================================================
-with tab_inpaint:
+elif selected_mode == "🧹 Xóa vật thể (Inpaint)":
+    canvas_w, canvas_h, canvas_bg_src = _get_canvas_geometry_and_bg()
     inp_left, inp_right = st.columns([2.15, 1.0], gap="medium")
 
     with inp_right:
         st.markdown("#### ⚙️ Công cụ tô chọn & Động cơ AI")
         tool_map = {
-            "🖌️ Cọ vẽ (Brush)": "freedraw",
-            "⬜ Khung (Rect)": "rect",
+            "🖌️ Cọ vẽ": "freedraw",
+            "⬜ Khung": "rect",
             "⬟ Đa giác": "polygon",
         }
         draw_tool_label = st.radio("Công cụ chọn vùng xóa", list(tool_map.keys()), horizontal=True)
@@ -1331,9 +1884,9 @@ with tab_inpaint:
         feather_px = st.slider("Làm mềm viền hòa trộn (px)", 0, 18, 5)
 
         engine_opts = [
-            "Gemini AI Inpainting (Tái tạo thông minh)",
+            "Gemini AI Inpainting (Tái tạo + tự khớp viền)",
             "Replicate AI Inpainting (LaMa / Flux / SDXL)",
-            "Cục bộ nhanh (OpenCV Telea — Miễn phí / Offline)",
+            "Cục bộ nhanh (OpenCV Telea — Offline)",
         ]
         default_eng_idx = 0 if gemini_ok else (1 if replicate_ok else 2)
         inpaint_engine = st.selectbox("Động cơ xử lý", engine_opts, index=default_eng_idx)
@@ -1345,7 +1898,7 @@ with tab_inpaint:
 
     with inp_left:
         st.markdown("#### 1️⃣ Tô lên chữ hoặc vật thể cần xóa")
-        st.caption("Tô màu đỏ phủ kín chi tiết cần xóa. Kết hợp Zoom 150–300% hoặc Focus Crop để xóa chính xác từng milimet.")
+        st.caption("Tô phủ kín chi tiết cần xóa. Kết hợp Zoom 150–300% hoặc Focus Crop để xóa chính xác.")
         canvas_inp = render_canvas(
             fill_color="rgba(255, 59, 92, 0.45)",
             stroke_width=brush_size if draw_mode == "freedraw" else 2,
@@ -1377,7 +1930,7 @@ with tab_inpaint:
             width="stretch",
             disabled=not has_mask,
         ):
-            with st.spinner("Đang xóa vật thể và tái tạo nền tự nhiên..."):
+            with st.spinner("Đang xóa vật thể, căn chỉnh viền ghép và tái tạo nền..."):
                 try:
                     if inpaint_engine.startswith("Gemini"):
                         out, meta = inpaint_with_gemini(
@@ -1385,7 +1938,7 @@ with tab_inpaint:
                             original_img=active_img,
                             mask_img=mask_img,
                             custom_prompt=inpaint_prompt,
-                            model=cfg.get("gemini_image_model", "gemini-3.1-flash-image"),
+                            model=cfg.get("gemini_image_model", "gemini-2.5-flash-image"),
                             feather_px=feather_px,
                             return_meta=True,
                         )
@@ -1429,16 +1982,15 @@ with tab_inpaint:
 
 
 # ===========================================================================
-# TAB 3: IMAGE COMPOSITING, BACKGROUND REMOVAL & ASSETS LIBRARY
+# MODE 3: 🖼️ IMAGE COMPOSITING, BACKGROUND REMOVAL & ASSETS LIBRARY
 # ===========================================================================
-with tab_comp:
+elif selected_mode == "🖼️ Ghép & Tách nền":
+    canvas_w, canvas_h, canvas_bg_src = _get_canvas_geometry_and_bg()
     comp_left, comp_right = st.columns([2.15, 1.0], gap="medium")
 
     with comp_left:
         st.markdown("#### 1️⃣ Khoanh / Kéo / Xoay khung đặt Con dấu, Chữ ký, Logo")
-        st.caption(
-            "Vẽ khung chữ nhật màu xanh tại vị trí muốn ghép (bật nút Edit trên canvas để kéo thả, phóng to hoặc xoay góc trực tiếp)."
-        )
+        st.caption("Vẽ khung xanh tại vị trí muốn ghép (bật Edit trên thanh canvas để kéo thả hoặc xoay trực tiếp).")
         canvas_comp = render_canvas(
             fill_color="rgba(56, 189, 248, 0.16)",
             stroke_width=2,
@@ -1473,14 +2025,12 @@ with tab_comp:
 
     with comp_right:
         st.markdown("#### 2️⃣ Thư viện mẫu & Tải ảnh phụ")
-
-        # --- Reusable Assets Library (`saved_assets/`) ---
         saved_list = list_saved_assets()
-        with st.expander(f"📁 Thư viện mẫu dùng nhanh ({len(saved_list)} mẫu đã lưu)", expanded=bool(saved_list)):
+        with st.expander(f"📁 Thư viện mẫu dùng nhanh ({len(saved_list)} mẫu)", expanded=bool(saved_list)):
             if not saved_list:
-                st.caption("Chưa có mẫu nào. Tải con dấu/chữ ký/logo bên dưới, tách nền rồi bấm **Lưu vào Thư viện** để dùng lại 1 click!")
+                st.caption("Chưa có mẫu nào. Tải con dấu/chữ ký/logo bên dưới, tách nền rồi bấm **Lưu vào Thư viện**!")
             else:
-                sel_asset = st.selectbox("Chọn mẫu đã lưu (Con dấu / Chữ ký / Logo)", saved_list, key="sel_saved_asset")
+                sel_asset = st.selectbox("Chọn mẫu đã lưu", saved_list, key="sel_saved_asset")
                 la1, la2 = st.columns(2)
                 if la1.button("📥 Dùng mẫu này", type="primary", width="stretch"):
                     loaded_ov = load_asset(sel_asset)
@@ -1495,7 +2045,6 @@ with tab_comp:
                         st.success(f"Đã tải mẫu `{sel_asset}`!")
                 if la2.button("🗑️ Xóa mẫu", width="stretch"):
                     if delete_asset(sel_asset):
-                        st.info(f"Đã xóa mẫu `{sel_asset}`.")
                         st.rerun()
 
         ov_upload = st.file_uploader(
@@ -1503,7 +2052,6 @@ with tab_comp:
             type=["png", "jpg", "jpeg", "webp"],
             key="overlay_uploader",
         )
-
         if ov_upload is not None:
             ov_bytes = ov_upload.getvalue()
             ov_id = f"{ov_upload.name}_{hashlib.md5(ov_bytes).hexdigest()[:10]}"
@@ -1521,7 +2069,7 @@ with tab_comp:
             st.info("👆 Chọn mẫu từ **Thư viện** hoặc tải lên ảnh con dấu, chữ ký, logo.")
         else:
             rmbg_modes = {
-                "Tự động xóa nền trắng/giấy (Con dấu, Chữ ký, Logo)": "auto_light",
+                "Tự động xóa nền giấy (Khử bóng chụp điện thoại — Con dấu/Chữ ký)": "auto_light",
                 "Tách theo màu nền viền (Logo nền đơn sắc)": "auto_color",
                 "Tách chủ thể ảnh (OpenCV GrabCut)": "grabcut",
                 "AI Tách nền chuyên sâu (Replicate RMBG)": "replicate_rmbg",
@@ -1566,12 +2114,11 @@ with tab_comp:
                 caption="Xem trước ảnh phụ (nền caro = trong suốt)",
             )
 
-            # Save processed overlay into Assets Library
             sv1, sv2 = st.columns([1.6, 1.0])
-            asset_name_in = sv1.text_input("Tên mẫu để lưu", placeholder="VD: Con_dau_cty, Chu_ky_GD", label_visibility="collapsed")
-            if sv2.button("💾 Lưu vào Thư viện", width="stretch"):
+            asset_name_in = sv1.text_input("Tên mẫu", placeholder="VD: Con_dau_cty, Chu_ky_GD", label_visibility="collapsed")
+            if sv2.button("💾 Lưu Thư viện", width="stretch"):
                 saved_stem = save_asset(asset_name_in or "mau_con_dau", st.session_state.ov_processed)
-                st.success(f"Đã lưu mẫu `{saved_stem}` vào `saved_assets/`!")
+                st.success(f"Đã lưu mẫu `{saved_stem}`!")
                 st.rerun()
 
             with st.expander("🎛️ Tinh chỉnh kích thước, góc xoay, độ mờ & tọa độ X/Y", expanded=True):
@@ -1622,8 +2169,7 @@ with tab_comp:
             )
 
             st.markdown("**👁️ Xem trước ghép ảnh**")
-            comp_view_img = comp_preview.crop(focus_box) if focus_box else comp_preview
-            st.image(comp_view_img, width="stretch")
+            st.image(comp_preview.crop(focus_box) if focus_box else comp_preview, width="stretch")
 
             if st.button("✅ Áp dụng ghép ảnh vào tài liệu", type="primary", width="stretch"):
                 commit_edit(comp_preview)
@@ -1634,9 +2180,10 @@ with tab_comp:
 
 
 # ===========================================================================
-# TAB 4: PRO TOOLS — EYEDROPPER, FAST REDACTION/COVER & SHAPES/ARROWS
+# MODE 4: 🎨 PRO TOOLS — EYEDROPPER, FAST REDACTION/COVER & SHAPES/ARROWS
 # ===========================================================================
-with tab_pro:
+elif selected_mode == "🎨 Hút màu & Vẽ hình":
+    canvas_w, canvas_h, canvas_bg_src = _get_canvas_geometry_and_bg()
     pro_left, pro_right = st.columns([2.15, 1.0], gap="medium")
 
     with pro_right:
@@ -1654,17 +2201,14 @@ with tab_pro:
     with pro_left:
         if pro_action_mode == "eyedropper":
             st.markdown("#### 1️⃣ Chấm chuột vào bất kỳ điểm nào trên ảnh để hút mã màu")
-            st.caption("Mỗi lần click sẽ lấy chính xác mã màu Hex & RGB tại điểm đó (hỗ trợ Zoom & Focus Crop).")
             pro_stroke_c = "#F59E0B"
             pro_fill_c = "rgba(245, 158, 11, 0.45)"
         elif pro_action_mode == "fill_rect":
             st.markdown("#### 1️⃣ Khoanh 1 hoặc nhiều vùng cần che trắng / tô phủ màu nền")
-            st.caption("Khoanh nhanh nhiều dòng/ô bảng biểu bị sai để tô trắng hoặc tô tiệp màu giấy ngay lập tức — không tốn Token AI.")
             pro_stroke_c = "#10B981"
             pro_fill_c = "rgba(16, 185, 129, 0.22)"
         else:
             st.markdown("#### 1️⃣ Vẽ hình chữ nhật, đường thẳng hoặc mũi tên trực tiếp lên tài liệu")
-            st.caption("Kéo chuột để vẽ nhiều nét/khung liên tiếp, sau đó tinh chỉnh độ dày, màu sắc và bấm Áp dụng.")
             pro_stroke_c = st.session_state.shape_color
             pro_fill_c = "rgba(0, 0, 0, 0)"
 
@@ -1686,7 +2230,7 @@ with tab_pro:
 
     with pro_right:
         if pro_action_mode == "eyedropper":
-            sample_rad = st.radio("Vùng lấy mẫu", ["Trung bình 3×3 (chống nhiễu ảnh scan)", "Chính xác 1 pixel"], horizontal=True)
+            sample_rad = st.radio("Vùng lấy mẫu", ["Trung bình 3×3 (chống nhiễu)", "Chính xác 1 pixel"], horizontal=True)
             rad_px = 1 if "3×3" in sample_rad else 0
 
             clicked_pt = extract_latest_point(
@@ -1723,11 +2267,12 @@ with tab_pro:
             ep1, ep2 = st.columns(2)
             if ep1.button("🎨 Dùng cho Tô che / Vẽ hình", width="stretch", type="primary"):
                 st.session_state.shape_color = p_hex
-                st.success(f"Đã gán màu `{p_hex}` cho công cụ Tô che & Vẽ hình!")
-            if ep2.button("✍️ Dùng cho Chữ (Tab 1)", width="stretch"):
+                st.success(f"Đã gán màu `{p_hex}` cho Tô che & Vẽ hình!")
+            if ep2.button("✍️ Dùng cho Chữ (Batch)", width="stretch"):
                 for b_item in st.session_state.batch_boxes.values():
                     b_item["text_color_hex"] = p_hex
-                st.success(f"Đã gán màu `{p_hex}` cho các ô chữ đang chọn ở Tab 1!")
+                    b_item["_rev"] = int(b_item.get("_rev", 0)) + 1
+                st.success(f"Đã đồng bộ màu `{p_hex}` cho các ô chữ đang chọn!")
         else:
             drawn_shapes = extract_shapes_from_canvas(
                 canvas_pro.json_data,

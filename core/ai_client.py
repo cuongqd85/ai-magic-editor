@@ -2,10 +2,11 @@
 and Replicate REST API.
 
 Handles:
-1. Text region OCR & style/font/size/color analysis (Gemini Vision with automatic key fallback)
-2. Smart Object & Text Removal / Inpainting (Gemini Image Edit with fallback & Replicate Inpainting)
-3. AI Background Removal (Replicate RMBG)
-4. Live API key connectivity verification
+1. Precision Text Region OCR & Style Analysis (Gemini Vision + CV exact pixel color/size/baseline)
+2. PDFSimpli-style Natural Language Command Planner (for both Text-Layer PDFs & Scanned Images)
+3. Direct Visual Command Execution & Smart Inpainting (with sub-pixel seam alignment)
+4. AI Background Removal (Replicate RMBG)
+5. Live API key connectivity verification & dynamic available-model discovery
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import io
 import json
 import re
 import time
+import unicodedata
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, TypeVar
 
 import numpy as np
@@ -22,7 +24,13 @@ import requests
 from PIL import Image
 
 from core.config_store import mask_api_key, normalize_key_list
-from core.image_ops import blend_inpainted_region, estimate_border_color, rgb_to_hex
+from core.fonts import map_ai_family_to_font
+from core.image_ops import (
+    analyze_box_typography_cv,
+    blend_inpainted_region,
+    estimate_border_color,
+    rgb_to_hex,
+)
 
 T = TypeVar("T")
 
@@ -35,6 +43,19 @@ def _pil_to_png_bytes(img: Image.Image) -> bytes:
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     return buf.getvalue()
+
+
+def _pil_to_jpeg_bytes(img: Image.Image, max_side: int = 1600, quality: int = 90) -> Tuple[bytes, Tuple[int, int]]:
+    im = img.convert("RGB")
+    scale = min(max_side / max(1, im.width), max_side / max(1, im.height), 1.0)
+    if scale < 1.0:
+        im = im.resize(
+            (max(64, int(round(im.width * scale))), max(64, int(round(im.height * scale)))),
+            Image.Resampling.LANCZOS,
+        )
+    buf = io.BytesIO()
+    im.save(buf, format="JPEG", quality=quality)
+    return buf.getvalue(), im.size
 
 
 def _pil_to_data_uri(img: Image.Image) -> str:
@@ -118,7 +139,6 @@ def _run_gemini_with_fallback(
     errors: List[str] = []
     for idx, key in enumerate(keys, start=1):
         try:
-            # google-genai sends `x-goog-api-key` cleanly for both `AQ.*` and `AIza*` keys
             client = genai.Client(api_key=key)
             result = call_fn(client)
             meta = {
@@ -135,7 +155,6 @@ def _run_gemini_with_fallback(
             has_next = idx < len(keys)
             if has_next and _is_retryable_key_error(exc):
                 continue
-            # Even on unexpected transport errors, try remaining backup keys before failing
             if has_next:
                 continue
 
@@ -143,16 +162,16 @@ def _run_gemini_with_fallback(
     extra_tip = ""
     if all("429" in e for e in errors):
         extra_tip = (
-            " Gợi ý: Cả các Key đều đang chạm hạn mức 429 cho model này — "
-            "hãy thử model nhẹ hơn (như `gemini-3.5-flash-lite`), bật Billing trên Google AI Studio, "
-            "hoặc chuyển sang Replicate / OpenCV cục bộ."
+            " Gợi ý: Các Key đều đang chạm hạn mức 429 cho model này — "
+            "hãy thử đổi model nhẹ hơn ở Sidebar, bật Billing trên Google AI Studio, "
+            "hoặc dùng tính năng Tìm & Thay thế / OpenCV cục bộ."
         )
     raise AIClientError(f"Lỗi {operation_label} trên tất cả {len(keys)} Key: {detail}.{extra_tip}")
 
 
 def test_gemini_keys(
     api_keys: str | Sequence[str],
-    model: str = "gemini-3.5-flash",
+    model: str = "gemini-2.5-flash",
 ) -> List[Dict[str, Any]]:
     """Test each configured Gemini key individually and report status per key."""
     keys = normalize_key_list(api_keys)
@@ -188,6 +207,32 @@ def test_gemini_keys(
                 }
             )
     return results
+
+
+def list_available_gemini_models(api_keys: str | Sequence[str]) -> Tuple[List[str], List[str]]:
+    """Query Google GenAI API for available vision/text models and image-edit models."""
+    def _invoke(client: Any) -> Tuple[List[str], List[str]]:
+        vision_models: List[str] = []
+        image_models: List[str] = []
+        for m in client.models.list():
+            name = str(getattr(m, "name", "") or "")
+            if name.startswith("models/"):
+                name = name[len("models/") :]
+            if "gemini" not in name.lower():
+                continue
+            low = name.lower()
+            if any(skip in low for skip in ("embedding", "aqa", "tts", "live", "native-audio")):
+                continue
+            if "image" in low:
+                image_models.append(name)
+            else:
+                vision_models.append(name)
+        vision_models = sorted(set(vision_models), reverse=True)
+        image_models = sorted(set(image_models), reverse=True)
+        return vision_models, image_models
+
+    (v_list, i_list), _ = _run_gemini_with_fallback(api_keys, _invoke, operation_label="List Gemini Models")
+    return v_list, i_list
 
 
 def _compute_context_crop(
@@ -242,9 +287,12 @@ def analyze_text_region_gemini(
     api_key: str | Sequence[str],
     full_img: Image.Image,
     box: Tuple[int, int, int, int],
-    model: str = "gemini-3.5-flash",
+    model: str = "gemini-2.5-flash",
 ) -> Dict[str, Any]:
-    """Use Gemini Vision API (with automatic multi-key fallback) to read text and style."""
+    """Use Gemini Vision API for OCR + font classification, combined with Computer Vision
+    pixel analysis (`analyze_box_typography_cv`) for EXACT ink color, bg color, tight ink box,
+    baseline Y, and PIL-calibrated font size!
+    """
     try:
         from google.genai import types
     except ImportError as exc:
@@ -253,30 +301,26 @@ def analyze_text_region_gemini(
     x1, y1, x2, y2 = box
     bw = max(1, x2 - x1)
     bh = max(1, y2 - y1)
-    pad = max(8, int(min(bw, bh) * 0.12))
+    pad = max(8, int(min(bw, bh) * 0.14))
     cx1 = max(0, x1 - pad)
     cy1 = max(0, y1 - pad)
     cx2 = min(full_img.width, x2 + pad)
     cy2 = min(full_img.height, y2 + pad)
     crop = full_img.convert("RGB").crop((cx1, cy1, cx2, cy2))
-
-    est_bg_hex = rgb_to_hex(estimate_border_color(full_img, box))
     crop_png = _pil_to_png_bytes(crop)
 
-    prompt = f"""Analyze the text inside this cropped image carefully.
-The cropped image dimensions are {crop.width}px wide by {crop.height}px tall, and the selected text box inside it is {bw}px wide by {bh}px tall.
-Return ONLY a valid JSON object (no markdown, no commentary) with these exact keys:
+    prompt = f"""Analyze the text inside this cropped document/image carefully.
+Focus ONLY on the primary text inside the crop ({bw}x{bh} px selection).
+Return ONLY a valid JSON object (no markdown, no extra text) with these exact keys:
 {{
-  "text": "<exact text recognized, preserving Vietnamese diacritics and newlines if multiline>",
-  "font_family": "<one of: sans-serif, serif, monospace, Noto Sans, Noto Serif, Roboto, Arial, Times New Roman>",
+  "text": "<exact text recognized, preserving Vietnamese diacritics, punctuation, and newlines if multiline>",
+  "font_family": "<closest match from: Times New Roman, Arial, Calibri, Cambria, Tahoma, Segoe UI, Georgia, Verdana, Roboto, Noto Serif, Noto Sans, Courier New, Consolas, serif, sans-serif, monospace>",
   "bold": <true or false>,
   "italic": <true or false>,
-  "font_size_px": <integer estimated font size in pixels relative to the {crop.height}px tall crop>,
-  "text_color_hex": "<#RRGGBB hex color of the text ink>",
-  "bg_color_hex": "<#RRGGBB hex color of the immediate background behind the text>",
   "alignment": "<one of: left, center, right>",
-  "rotation_deg": <float clockwise rotation in degrees, usually 0.0>
-}}"""
+  "rotation_deg": <float clockwise rotation in degrees, 0.0 if horizontal>
+}}
+Note: Official Vietnamese documents/contracts/forms most often use "Times New Roman" (serif with sharp bracketed serifs) or "Arial"/"Calibri"/"Tahoma" (clean sans-serif). Inspect serif feet carefully!"""
 
     def _invoke(client: Any) -> Any:
         return client.models.generate_content(
@@ -306,35 +350,392 @@ Return ONLY a valid JSON object (no markdown, no commentary) with these exact ke
     except Exception as exc:
         raise AIClientError(f"Không thể đọc JSON từ phản hồi Gemini: {exc}\nPhản hồi thô: {raw_text[:300]}") from exc
 
-    default_size = max(10, min(220, int(round(bh * 0.62))))
-    try:
-        font_size_px = int(round(float(data.get("font_size_px", default_size))))
-    except Exception:
-        font_size_px = default_size
-    font_size_px = max(8, min(300, font_size_px))
+    recognized_text = unicodedata.normalize("NFC", str(data.get("text", "")))
+    raw_family = str(data.get("font_family", "Times New Roman"))
+    mapped_font = map_ai_family_to_font(raw_family)
+    is_bold = bool(data.get("bold", False))
+    is_italic = bool(data.get("italic", False))
 
     try:
         rot = float(data.get("rotation_deg", 0.0))
     except Exception:
         rot = 0.0
     rot = max(-180.0, min(180.0, rot))
+    if abs(rot) < 0.8:
+        rot = 0.0
 
-    align = str(data.get("alignment", "left")).lower()
+    # Measure TRUE ink color, bg color, tight ink_box, baseline_y, and PIL-calibrated font size from pixels!
+    cv_info = analyze_box_typography_cv(
+        img=full_img,
+        box=box,
+        known_text=recognized_text,
+        font_name=mapped_font,
+        bold=is_bold,
+        italic=is_italic,
+    )
+
+    align = str(data.get("alignment", cv_info["alignment"])).lower()
     if align not in ("left", "center", "right"):
-        align = "left"
+        align = cv_info["alignment"]
 
     return {
-        "text": str(data.get("text", "")),
-        "font_family": str(data.get("font_family", "sans-serif")),
-        "bold": bool(data.get("bold", False)),
-        "italic": bool(data.get("italic", False)),
-        "font_size_px": font_size_px,
-        "text_color_hex": str(data.get("text_color_hex", "#1A1A1A")),
-        "bg_color_hex": str(data.get("bg_color_hex", est_bg_hex)),
+        "text": recognized_text,
+        "font_family": raw_family,
+        "font_name": mapped_font,
+        "bold": is_bold,
+        "italic": is_italic,
+        "font_size_px": int(cv_info["font_size_px"]),
+        "text_color_hex": str(cv_info["text_color_hex"]),
+        "bg_color_hex": str(cv_info["bg_color_hex"]),
         "alignment": align,
         "rotation_deg": rot,
+        "ink_box": cv_info["ink_box"],
+        "baseline_y": cv_info["baseline_y"],
+        "est_noise": cv_info["est_noise"],
+        "est_blur": cv_info["est_blur"],
+        "source": "gemini+cv",
         "_meta": meta,
     }
+
+
+def plan_command_on_pdf_lines_gemini(
+    api_key: str | Sequence[str],
+    command: str,
+    pdf_lines: List[Dict[str, Any]],
+    page_img: Image.Image,
+    model: str = "gemini-2.5-flash",
+) -> Dict[str, Any]:
+    """PDFSimpli-style Command Planner for PDF pages with selectable text layer.
+    Sends indexed exact PDF lines + page thumbnail to Gemini and returns structured
+    `replace` / `erase` operations anchored directly to exact PDF line IDs (100% exact font/size/color/baseline!).
+    """
+    try:
+        from google.genai import types
+    except ImportError as exc:
+        raise AIClientError(f"Chưa cài thư viện google-genai: {exc}") from exc
+
+    img_w, img_h = page_img.size
+    jpeg_bytes, _ = _pil_to_jpeg_bytes(page_img, max_side=1280, quality=85)
+
+    # Compact line catalog with normalized spatial positions so AI understands layout ("góc dưới phải", "cột thành tiền")
+    catalog_rows = []
+    for ln in pdf_lines[:260]:
+        bx1, by1, bx2, by2 = ln["box"]
+        catalog_rows.append(
+            {
+                "id": ln["id"],
+                "text": ln["text"],
+                "pos": [
+                    round(by1 * 1000 / max(1, img_h)),
+                    round(bx1 * 1000 / max(1, img_w)),
+                    round(by2 * 1000 / max(1, img_h)),
+                    round(bx2 * 1000 / max(1, img_w)),
+                ],
+            }
+        )
+
+    prompt = f"""You are an intelligent Vietnamese/English PDF Document Editor assistant (like PDFSimpli AI).
+The user gave this editing command:
+\"\"\"{command.strip()}\"\"\"
+
+Below is the exact indexed list of text lines on this PDF page (with `pos = [ymin, xmin, ymax, xmax]` in 0..1000 normalized coordinates). An image of the page is also attached for visual layout context.
+
+PDF TEXT LINES:
+{json.dumps(catalog_rows, ensure_ascii=False)}
+
+Analyze the command and return ONLY a valid JSON object with this schema:
+{{
+  "summary": "<short Vietnamese summary of what will be changed>",
+  "needs_visual_ai": <true ONLY if the command asks to edit non-text visual elements like removing a red stamp, signature, photo object, watermark, or cleaning shadows; otherwise false>,
+  "visual_prompt": "<English instruction for image editing if needs_visual_ai is true, else empty string>",
+  "operations": [
+    {{
+      "line_id": <integer id from PDF TEXT LINES>,
+      "action": "<'replace' or 'erase'>",
+      "match_substring": "<exact substring inside line text to replace/erase if only part of the line changes, OR empty string '' if replacing/erasing the entire line>",
+      "new_text": "<replacement text preserving Vietnamese diacritics & formatting, or '' if action is erase>",
+      "override_color_hex": "<optional '#RRGGBB' ONLY if the user explicitly asked to change text color, otherwise null>",
+      "reason": "<brief Vietnamese explanation>"
+    }}
+  ]
+}}
+
+Rules:
+- Only include lines that ACTUALLY need changing according to the user's command.
+- If the user asks to replace a specific word/date/name/number that appears inside a longer line (e.g. changing '05/12/2026' inside 'Hà Nội, ngày 05/12/2026'), prefer setting `match_substring` to the exact old substring and `new_text` to ONLY the new substring so surrounding words stay 100% untouched!
+- If the entire line changes or recalculates cleanly as a whole, set `match_substring` to "" and `new_text` to the full updated line.
+- Never invent line IDs that do not exist in the list."""
+
+    def _invoke(client: Any) -> Any:
+        return client.models.generate_content(
+            model=model,
+            contents=[
+                types.Part.from_bytes(data=jpeg_bytes, mime_type="image/jpeg"),
+                prompt,
+            ],
+            config=types.GenerateContentConfig(
+                temperature=0.1,
+                response_mime_type="application/json",
+            ),
+        )
+
+    response, meta = _run_gemini_with_fallback(
+        api_key,
+        _invoke,
+        operation_label=f"AI Command Planner ({model})",
+    )
+    raw_text = getattr(response, "text", None) or ""
+    if not raw_text:
+        raise AIClientError("AI không trả về kế hoạch chỉnh sửa. Vui lòng thử diễn đạt lại lệnh rõ hơn.")
+
+    try:
+        data = _extract_json_block(raw_text)
+    except Exception as exc:
+        raise AIClientError(f"Không đọc được JSON kế hoạch từ AI: {exc}\n{raw_text[:260]}") from exc
+
+    return {
+        "summary": str(data.get("summary", "Đã lập kế hoạch chỉnh sửa")),
+        "needs_visual_ai": bool(data.get("needs_visual_ai", False)),
+        "visual_prompt": str(data.get("visual_prompt", "")),
+        "operations": data.get("operations") if isinstance(data.get("operations"), list) else [],
+        "_meta": meta,
+    }
+
+
+def plan_command_on_image_gemini(
+    api_key: str | Sequence[str],
+    command: str,
+    full_img: Image.Image,
+    model: str = "gemini-2.5-flash",
+) -> Dict[str, Any]:
+    """PDFSimpli-style Command Planner for Images & Scanned PDFs (no text layer).
+    Uses Gemini Vision native 0..1000 `box_2d` localization + CV exact pixel calibration
+    so every planned text edit automatically gets true ink color, bg color, baseline, and exact size!
+    """
+    try:
+        from google.genai import types
+    except ImportError as exc:
+        raise AIClientError(f"Chưa cài thư viện google-genai: {exc}") from exc
+
+    img_w, img_h = full_img.size
+    jpeg_bytes, _ = _pil_to_jpeg_bytes(full_img, max_side=1600, quality=92)
+
+    prompt = f"""You are a precision Vietnamese/English Document & Image Editor assistant (like PDFSimpli AI).
+The user gave this editing command for the attached image:
+\"\"\"{command.strip()}\"\"\"
+
+Locate EVERY text region on the image that must be edited or erased to fulfill this command.
+Return ONLY a valid JSON object with this exact schema:
+{{
+  "summary": "<short Vietnamese summary of what will be changed>",
+  "needs_visual_ai": <true ONLY if the command is mainly a non-text visual edit like removing a stamp, signature, photo object, watermark, stain, or whitening background; otherwise false>,
+  "visual_prompt": "<detailed English instruction for image editing if needs_visual_ai is true, else empty string>",
+  "operations": [
+    {{
+      "action": "<'replace' or 'erase'>",
+      "box_2d": [<ymin>, <xmin>, <ymax>, <xmax>],
+      "old_text": "<exact text currently visible inside box_2d>",
+      "new_text": "<replacement text preserving Vietnamese diacritics, or '' if erase>",
+      "font_family": "<closest match from: Times New Roman, Arial, Calibri, Cambria, Tahoma, Segoe UI, Georgia, Verdana, Roboto, Noto Serif, Noto Sans, Courier New, serif, sans-serif, monospace>",
+      "bold": <true or false>,
+      "italic": <true or false>,
+      "align": "<left, center, or right>",
+      "override_color_hex": "<optional '#RRGGBB' ONLY if user explicitly requested a new text color, otherwise null>",
+      "reason": "<brief Vietnamese explanation>"
+    }}
+  ]
+}}
+
+CRITICAL bounding box rules:
+- `box_2d` MUST be `[ymin, xmin, ymax, xmax]` normalized to integers in `[0, 1000]` (0=top/left, 1000=bottom/right).
+- Wrap `box_2d` tightly around ONLY the exact target text/number/phrase being changed (do NOT include unrelated neighboring columns or table gridlines if avoidable).
+- Preserve exact Vietnamese diacritics and uppercase/lowercase style."""
+
+    def _invoke(client: Any) -> Any:
+        return client.models.generate_content(
+            model=model,
+            contents=[
+                types.Part.from_bytes(data=jpeg_bytes, mime_type="image/jpeg"),
+                prompt,
+            ],
+            config=types.GenerateContentConfig(
+                temperature=0.1,
+                response_mime_type="application/json",
+            ),
+        )
+
+    response, meta = _run_gemini_with_fallback(
+        api_key,
+        _invoke,
+        operation_label=f"AI Image Command Planner ({model})",
+    )
+    raw_text = getattr(response, "text", None) or ""
+    if not raw_text:
+        raise AIClientError("AI không trả về kế hoạch chỉnh sửa. Hãy thử diễn đạt lại lệnh cụ thể hơn.")
+
+    try:
+        data = _extract_json_block(raw_text)
+    except Exception as exc:
+        raise AIClientError(f"Không đọc được JSON kế hoạch từ AI: {exc}\n{raw_text[:260]}") from exc
+
+    raw_ops = data.get("operations") if isinstance(data.get("operations"), list) else []
+    calibrated_ops: List[Dict[str, Any]] = []
+
+    for op in raw_ops:
+        b2d = op.get("box_2d")
+        if not isinstance(b2d, (list, tuple)) or len(b2d) != 4:
+            continue
+        try:
+            ymin, xmin, ymax, xmax = [float(v) for v in b2d]
+        except Exception:
+            continue
+        x1 = max(0, min(img_w - 2, int(round(xmin * img_w / 1000.0))))
+        y1 = max(0, min(img_h - 2, int(round(ymin * img_h / 1000.0))))
+        x2 = max(x1 + 4, min(img_w, int(round(xmax * img_w / 1000.0))))
+        y2 = max(y1 + 4, min(img_h, int(round(ymax * img_h / 1000.0))))
+        # Add small safety margin (3px) so tight VLM box never clips diacritics
+        box = (max(0, x1 - 3), max(0, y1 - 3), min(img_w, x2 + 3), min(img_h, y2 + 3))
+
+        old_txt = unicodedata.normalize("NFC", str(op.get("old_text", "")))
+        new_txt = unicodedata.normalize("NFC", str(op.get("new_text", "")))
+        action = str(op.get("action", "replace")).lower()
+        if action not in ("replace", "erase"):
+            action = "replace"
+        if action == "erase":
+            new_txt = ""
+
+        mapped_font = map_ai_family_to_font(str(op.get("font_family", "Times New Roman")))
+        is_bold = bool(op.get("bold", False))
+        is_italic = bool(op.get("italic", False))
+
+        # Run exact CV typography measurement inside full-resolution box!
+        cv_info = analyze_box_typography_cv(
+            img=full_img,
+            box=box,
+            known_text=old_txt,
+            font_name=mapped_font,
+            bold=is_bold,
+            italic=is_italic,
+        )
+
+        override_hex = op.get("override_color_hex")
+        text_hex = (
+            str(override_hex).strip()
+            if isinstance(override_hex, str) and re.fullmatch(r"#?[0-9A-Fa-f]{6}", override_hex.strip())
+            else cv_info["text_color_hex"]
+        )
+        if not text_hex.startswith("#"):
+            text_hex = "#" + text_hex
+
+        align = str(op.get("align", cv_info["alignment"])).lower()
+        if align not in ("left", "center", "right"):
+            align = cv_info["alignment"]
+
+        calibrated_ops.append(
+            {
+                "enabled": True,
+                "action": action,
+                "box": box,
+                "ink_box": cv_info["ink_box"],
+                "baseline_y": cv_info["baseline_y"],
+                "old_text": old_txt,
+                "text": new_txt,
+                "font_name": mapped_font,
+                "font_size_px": int(cv_info["font_size_px"]),
+                "bold": is_bold,
+                "italic": is_italic,
+                "text_color_hex": text_hex,
+                "bg_color_hex": cv_info["bg_color_hex"],
+                "align": align,
+                "bg_mode": "stroke_inpaint",
+                "ink_blend": "multiply" if cv_info["est_noise"] >= 1.5 else "normal",
+                "realism_blur": cv_info["est_blur"],
+                "realism_grain": cv_info["est_noise"],
+                "reason": str(op.get("reason", "")),
+                "source": "image+cv",
+            }
+        )
+
+    return {
+        "summary": str(data.get("summary", "Đã lập kế hoạch chỉnh sửa")),
+        "needs_visual_ai": bool(data.get("needs_visual_ai", False)),
+        "visual_prompt": str(data.get("visual_prompt", "")),
+        "operations": calibrated_ops,
+        "_meta": meta,
+    }
+
+
+def execute_visual_command_gemini(
+    api_key: str | Sequence[str],
+    original_img: Image.Image,
+    instruction: str,
+    model: str = "gemini-2.5-flash-image",
+) -> Tuple[Image.Image, Dict[str, Any]]:
+    """Execute a natural-language visual edit command directly via Gemini Image Edit model
+    (ideal for removing stamps/watermarks, brightening/cleaning scanned paper, removing stains).
+    """
+    try:
+        from google.genai import types
+    except ImportError as exc:
+        raise AIClientError(f"Chưa cài thư viện google-genai: {exc}") from exc
+
+    orig_rgb = original_img.convert("RGB")
+    max_side = 1536
+    scale = min(max_side / max(1, orig_rgb.width), max_side / max(1, orig_rgb.height), 1.0)
+    if scale < 1.0:
+        send_img = orig_rgb.resize(
+            (max(64, int(round(orig_rgb.width * scale))), max(64, int(round(orig_rgb.height * scale)))),
+            Image.Resampling.LANCZOS,
+        )
+    else:
+        send_img = orig_rgb
+
+    orig_png = _pil_to_png_bytes(send_img)
+    prompt = (
+        "You are a professional document and photo restoration studio. "
+        f"Apply ONLY this exact user instruction to the image: {instruction.strip()}. "
+        "Keep ALL other text, numbers, table lines, framing, aspect ratio, and layout 100% identical and sharp. "
+        "Return ONLY the edited image."
+    )
+
+    def _invoke(client: Any) -> Any:
+        return client.models.generate_content(
+            model=model,
+            contents=[
+                types.Part.from_bytes(data=orig_png, mime_type="image/png"),
+                prompt,
+            ],
+            config=types.GenerateContentConfig(
+                response_modalities=["IMAGE", "TEXT"],
+            ),
+        )
+
+    response, meta = _run_gemini_with_fallback(
+        api_key,
+        _invoke,
+        operation_label=f"Gemini Visual Command ({model})",
+    )
+
+    out_img: Optional[Image.Image] = None
+    candidates = getattr(response, "candidates", None) or []
+    for cand in candidates:
+        content = getattr(cand, "content", None)
+        parts = getattr(content, "parts", None) or []
+        for part in parts:
+            inline = getattr(part, "inline_data", None)
+            if inline and getattr(inline, "data", None):
+                out_img = Image.open(io.BytesIO(inline.data)).convert("RGB")
+                break
+        if out_img is not None:
+            break
+
+    if out_img is None:
+        msg = getattr(response, "text", "") or "Model không trả về ảnh đầu ra."
+        raise AIClientError(f"Gemini ({model}) không trả về ảnh đã xử lý. Chi tiết: {msg[:250]}")
+
+    if out_img.size != orig_rgb.size:
+        out_img = out_img.resize(orig_rgb.size, Image.Resampling.LANCZOS)
+    return out_img, meta
 
 
 def inpaint_with_gemini(
@@ -342,11 +743,13 @@ def inpaint_with_gemini(
     original_img: Image.Image,
     mask_img: Image.Image,
     custom_prompt: str = "",
-    model: str = "gemini-3.1-flash-image",
+    model: str = "gemini-2.5-flash-image",
     feather_px: int = 5,
     return_meta: bool = False,
 ) -> Image.Image | Tuple[Image.Image, Dict[str, Any]]:
-    """Use Gemini native image-editing model (with multi-key fallback) to erase masked content."""
+    """Use Gemini native image-editing model (with multi-key fallback & sub-pixel seam alignment)
+    to erase masked content cleanly.
+    """
     try:
         from google.genai import types
     except ImportError as exc:
@@ -415,10 +818,17 @@ def inpaint_with_gemini(
         msg = getattr(response, "text", "") or "Model không trả về ảnh đầu ra."
         raise AIClientError(
             f"Gemini ({model}) không trả về ảnh đã xử lý. Hãy chọn model hỗ trợ xuất ảnh "
-            f"(như `gemini-3.1-flash-image` hoặc `gemini-3.1-flash-lite-image`). Chi tiết: {msg[:250]}"
+            f"(như `gemini-2.5-flash-image` hoặc `gemini-3.1-flash-image`). Chi tiết: {msg[:250]}"
         )
 
-    blended_crop = blend_inpainted_region(crop_img, out_img, crop_mask, feather_px=feather_px)
+    # Sub-pixel phase-correlation seam alignment + border color matching!
+    blended_crop = blend_inpainted_region(
+        crop_img,
+        out_img,
+        crop_mask,
+        feather_px=feather_px,
+        align_seam=True,
+    )
     result = original_img.convert("RGB").copy()
     result.paste(blended_crop, (crop_box[0], crop_box[1]))
     if return_meta:
@@ -552,7 +962,7 @@ def inpaint_with_replicate(
     output = _run_replicate_prediction(api_key, model_slug, payload)
     out_img = _download_replicate_image(output).convert("RGB")
 
-    blended_crop = blend_inpainted_region(crop_img, out_img, crop_mask, feather_px=feather_px)
+    blended_crop = blend_inpainted_region(crop_img, out_img, crop_mask, feather_px=feather_px, align_seam=True)
     result = original_img.convert("RGB").copy()
     result.paste(blended_crop, (crop_box[0], crop_box[1]))
     return result

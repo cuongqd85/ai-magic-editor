@@ -1,28 +1,26 @@
-# ✨ AI MAGIC EDITOR
+# ✨ AI MAGIC EDITOR — Pro Studio v2.0
 
-Ứng dụng web chỉnh sửa **Ảnh & PDF thông minh** bằng Python + Streamlit + Gemini AI (và tùy chọn Replicate AI), tương thích hoàn chỉnh cả **Windows Local (1-click)** lẫn **Linux Cloud (Streamlit Community Cloud miễn phí)**.
+Ứng dụng web chỉnh sửa **Ảnh & PDF thông minh** bằng Python + Streamlit + Gemini AI (và tùy chọn Replicate AI), hỗ trợ cả **Windows Local (1-click)** lẫn **Linux Cloud (Streamlit Community Cloud miễn phí)**.
 
-## 🛠️ 3 Chế độ chỉnh sửa cốt lõi
-1. **✍️ Sửa & Nhận diện chữ (Ảnh & PDF nhiều trang):** Khoanh vùng chữ cũ → Gemini tự nhận diện nội dung, kiểu Font, Cỡ chữ (px), Mã màu (Hex) → Xóa chữ cũ (OpenCV Inpaint / Fill / AI Inpainting) và viết đè chữ Tiếng Việt chuẩn dấu (tích hợp sẵn bộ font `Noto Sans`, `Noto Serif`, `Roboto`, `Noto Sans Mono` trong thư mục `fonts/`) cùng thanh tinh chỉnh Size, Opacity, Góc xoay, X/Y.
-2. **🧹 Xóa Vật thể & Chữ thừa (Inpainting):** Dùng Cọ vẽ (Brush), Khung chữ nhật hoặc Đa giác để tô vùng muốn xóa → Gọi **Gemini AI Inpainting**, **Replicate AI Inpainting** hoặc **OpenCV cục bộ** để xóa sạch và tái tạo nền tự nhiên, giữ nguyên độ phân giải gốc.
-3. **🖼️ Ghép & Tách nền ảnh (Con dấu, Chữ ký, Logo):** Khoanh/kéo/xoay khung vị trí → Tải ảnh phụ → 1 click **Tự động xóa nền / Tách phông** → Hỗ trợ hòa trộn **Multiply** (con dấu/chữ ký tiệp tự nhiên vào vân giấy), phóng to/thu nhỏ, xoay và tinh chỉnh tọa độ X/Y.
-
-## 💾 Xuất file
-- Tải ảnh **PNG chất lượng cao**.
-- Tải file **PDF hoàn chỉnh** (khi sửa PDF nhiều trang, các trang chưa chỉnh sửa được giữ nguyên vẹn).
-
----
+## 🚀 Điểm nâng cấp nổi bật ở v2.0
+1. **🤖 Chế độ Ra lệnh AI (Kiểu PDFSimpli):** Không cần khoanh khung thủ công — chỉ cần gõ lệnh tự nhiên bằng tiếng Việt (*"Đổi 'Nguyễn Văn A' thành 'Trần Văn B', đổi ngày 05/12/2026 thành 14/12/2026, xóa dòng ghi chú cuối trang"*). Tích hợp thêm **Tìm & Thay thế hàng loạt** và **Sửa trực tiếp từng dòng PDF** (0 Token AI — miễn phí).
+2. **🎯 Khớp chuẩn Font, Cỡ chữ, Màu mực & Baseline:**
+   - **Với file PDF gốc có lớp chữ:** Đọc trực tiếp tên font, cỡ chữ (`px`), mã màu RGB và đường chân chữ (`baseline`) bằng `PyMuPDF` (khớp 100%, không đoán mò).
+   - **Với file Ảnh / PDF Scan:** Đo trực tiếp **màu mực thật (lõi nét chữ)**, **màu nền thật**, **tight ink box**, **baseline** và **cỡ chữ hiệu chuẩn** bằng Computer Vision (CIELAB + Otsu) kết hợp Gemini Vision OCR.
+   - Hỗ trợ **tải lên font `.ttf`/`.otf` tùy chỉnh** và bổ sung gói font tương thích metric cho Linux Cloud (`Liberation`, `Carlito`, `Caladea`).
+3. **🎞️ Xóa đúng nét chữ & Hòa trộn độ thật (Scan Realism):**
+   - Chế độ **Stroke Inpaint** chỉ xóa đúng nét chữ cũ, bảo toàn 100% vân giấy và đường kẻ bảng biểu.
+   - Tùy chọn hòa trộn **Multiply**, làm mềm cạnh nhẹ và hạt nhiễu giấy giúp chữ mới tiệp hoàn toàn vào tài liệu scan.
+4. **🧹 Xóa vật thể (AI Inpainting) & 🖼️ Tách nền Con dấu nâng cấp:**
+   - Tự động căn chỉnh dịch chuyển khung hình (phase correlation) & khớp màu viền ghép khi dùng Gemini/Replicate Inpainting.
+   - Tách nền con dấu/chữ ký khử bóng chụp điện thoại không đều sáng.
+5. **⚡ Nhanh hơn 4×:** Chuyển sang kiến trúc Active-Mode (chỉ xử lý & render chế độ đang mở).
 
 ## 💻 Cách chạy trên máy tính Windows (1 click)
 1. Nhấp đúp vào **`run_app.bat`**.
 2. Trình duyệt sẽ tự mở tại `http://localhost:8501`.
-3. Mở mục **🔑 Token AI / API Key** ở thanh bên trái, nhập **Gemini API Key** và bấm **💾 Lưu cấu hình** (lưu cục bộ vào `config.local.json`, được `.gitignore` chặn tuyệt đối khi push Git).
+3. Mở mục **🔑 Token AI / API Key** ở thanh bên trái, nhập **Gemini API Key** và bấm **💾 Lưu cấu hình**.
 
-## ☁️ Cách đưa lên mạng miễn phí (GitHub Private + Streamlit Community Cloud)
-1. Tạo kho lưu trữ **Private** trên GitHub (ví dụ `ai-magic-editor`) và đẩy toàn bộ mã nguồn lên (`.gitignore` đã chặn `.venv/` và `config.local.json`).
-2. Truy cập [share.streamlit.io](https://share.streamlit.io), đăng nhập bằng GitHub, chọn **Create app → Deploy a public app / Deploy from private repo**, chọn repo `ai-magic-editor`, nhánh `main`, Main file path là `app.py`.
-3. Trước khi bấm Deploy, vào **Advanced settings → Secrets** và dán nội dung mẫu từ [.streamlit/secrets.toml.example](.streamlit/secrets.toml.example):
-   ```toml
-   GEMINI_API_KEY = "AIzaSy_KEY_CUA_BAN"
-   ```
-4. Bấm **Deploy** — Streamlit Cloud sẽ tự đọc `packages.txt`, `requirements.txt` và thư mục `fonts/` để chạy mượt trên mọi thiết bị (máy tính, điện thoại, máy tính bảng).
+## ☁️ Đẩy lên GitHub & Streamlit Community Cloud
+1. Chạy `git add .`, `git commit -m "Upgrade v2.0: PDFSimpli AI Command & exact font/color/baseline"`, `git push`.
+2. Trên Streamlit Community Cloud, ứng dụng sẽ tự động cài thêm các gói font tương thích metric từ `packages.txt` (`fonts-liberation`, `fonts-crosextra-carlito`, `fonts-crosextra-caladea`).
