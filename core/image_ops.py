@@ -430,44 +430,115 @@ def _strip_border_gridlines(mask_u8: np.ndarray) -> np.ndarray:
 
 def _segment_ink_in_patch(
     patch_rgb: np.ndarray,
-    bg_rgb: Tuple[int, int, int],
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Segment text ink pixels from background inside an RGB patch using CIELAB Delta-E + Otsu.
-    Works accurately for dark ink, colored ink (blue/red), and light text on dark headers.
-    Returns `(ink_mask_u8, delta_e_f32)`.
+    bg_rgb: Optional[Tuple[int, int, int]] = None,
+) -> Tuple[np.ndarray, np.ndarray, Tuple[int, int, int]]:
+    """Segment text ink pixels from background inside an RGB patch using interior 2-cluster
+    CIELAB K-means + border-dominance disambiguation.
+    Accurately handles:
+    - Dark or colored ink (blue/red/green) on white/cream paper
+    - White or light text on colored/gradient banners (e.g. white text on gold/blue banner!)
+    - Shadows and subtle background gradients
+    Returns `(ink_mask_u8, delta_e_f32, detected_bg_rgb)`.
     """
     h, w = patch_rgb.shape[:2]
-    if h == 0 or w == 0:
-        return np.zeros((h, w), dtype=np.uint8), np.zeros((h, w), dtype=np.float32)
+    fallback_bg = bg_rgb if bg_rgb is not None else (255, 255, 255)
+    if h < 2 or w < 2:
+        return np.zeros((h, w), dtype=np.uint8), np.zeros((h, w), dtype=np.float32), fallback_bg
 
     patch_lab = cv2.cvtColor(patch_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
-    bg_pixel = np.array([[[bg_rgb[0], bg_rgb[1], bg_rgb[2]]]], dtype=np.uint8)
-    bg_lab = cv2.cvtColor(bg_pixel, cv2.COLOR_RGB2LAB).astype(np.float32)[0, 0]
+    flat_lab = patch_lab.reshape(-1, 3)
+    n_px = flat_lab.shape[0]
 
+    # Subsample deterministically for fast K-means (< 1ms even on large boxes)
+    if n_px > 4000:
+        step = max(1, n_px // 4000)
+        sample_lab = flat_lab[::step]
+    else:
+        sample_lab = flat_lab
+
+    # Run 2-cluster K-means in CIELAB directly inside the box to separate true background vs ink
+    criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 15, 0.5)
+    try:
+        _, _, centers = cv2.kmeans(
+            sample_lab,
+            2,
+            None,
+            criteria,
+            3,
+            cv2.KMEANS_PP_CENTERS,
+        )
+    except Exception:
+        centers = None
+
+    if centers is not None and float(np.linalg.norm(centers[0] - centers[1])) >= 12.0:
+        d0 = np.linalg.norm(patch_lab - centers[0][None, None, :], axis=2)
+        d1 = np.linalg.norm(patch_lab - centers[1][None, None, :], axis=2)
+        is_c1 = d1 < d0  # bool mask (h, w)
+
+        # Background cluster ALWAYS occupies the majority of interior pixels (typically 65%-95%)
+        # AND dominates an inset border ring (inset by 3px so outer table gridlines never fool it!)
+        inset = 3 if min(h, w) >= 18 else 0
+        pad_b = min(3, max(1, (min(h, w) - 2 * inset) // 6))
+        border_mask = np.zeros((h, w), dtype=bool)
+        y_a, y_b = inset, max(inset + 1, h - inset)
+        x_a, x_b = inset, max(inset + 1, w - inset)
+        border_mask[y_a : min(y_b, y_a + pad_b), x_a:x_b] = True
+        border_mask[max(y_a, y_b - pad_b) : y_b, x_a:x_b] = True
+        border_mask[y_a:y_b, x_a : min(x_b, x_a + pad_b)] = True
+        border_mask[y_a:y_b, max(x_a, x_b - pad_b) : x_b] = True
+
+        b_share_1 = float(is_c1[border_mask].mean()) if border_mask.any() else float(is_c1.mean())
+        a_share_1 = float(is_c1.mean())
+        score_1 = 0.65 * a_share_1 + 0.35 * b_share_1
+        score_0 = 1.0 - score_1
+
+        if score_1 >= score_0:
+            bg_center_lab = centers[1]
+            bg_bool = is_c1
+        else:
+            bg_center_lab = centers[0]
+            bg_bool = ~is_c1
+
+        # Compute true background RGB from background cluster pixels inside the box
+        bg_px_rgb = patch_rgb[bg_bool]
+        if len(bg_px_rgb) >= 4:
+            med_bg = np.median(bg_px_rgb, axis=0)
+            det_bg_rgb = (int(round(med_bg[0])), int(round(med_bg[1])), int(round(med_bg[2])))
+        else:
+            det_bg_rgb = fallback_bg
+
+        delta_e = np.linalg.norm(patch_lab - bg_center_lab[None, None, :], axis=2)
+        cluster_sep = float(np.linalg.norm(centers[0] - centers[1]))
+        # Adaptive threshold between background center and ink center (resists gradient banners!)
+        de_thresh = max(13.0, min(cluster_sep * 0.48, 34.0))
+        ink_mask = ((delta_e >= de_thresh) & (~bg_bool)).astype(np.uint8) * 255
+        ink_mask = _strip_border_gridlines(ink_mask)
+        return ink_mask, delta_e, det_bg_rgb
+
+    # Fallback when box is nearly uniform or K-means separation is tiny
+    bg_pixel = np.array([[[fallback_bg[0], fallback_bg[1], fallback_bg[2]]]], dtype=np.uint8)
+    bg_lab = cv2.cvtColor(bg_pixel, cv2.COLOR_RGB2LAB).astype(np.float32)[0, 0]
     delta_e = np.linalg.norm(patch_lab - bg_lab[None, None, :], axis=2)
     max_de = float(np.max(delta_e))
     if max_de < 12.0:
-        return np.zeros((h, w), dtype=np.uint8), delta_e
+        return np.zeros((h, w), dtype=np.uint8), delta_e, fallback_bg
 
-    # Scale Delta-E to 0..255 for Otsu automatic threshold
     scale = 255.0 / max(max_de, 1.0)
     de_u8 = np.clip(delta_e * scale, 0, 255).astype(np.uint8)
     otsu_val, _ = cv2.threshold(de_u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     de_thresh = max(14.0, float(otsu_val) / scale)
-
     ink_mask = ((delta_e >= de_thresh).astype(np.uint8)) * 255
     ink_mask = _strip_border_gridlines(ink_mask)
-    return ink_mask, delta_e
+    return ink_mask, delta_e, fallback_bg
 
 
 def create_text_stroke_mask(
     img: Image.Image,
     box: Tuple[int, int, int, int],
-    dilate_px: int = 2,
+    dilate_px: int = 3,
 ) -> Image.Image:
     """Build a stroke-aware binary 'L' mask covering ONLY the text ink strokes inside `box`
-    (preserving surrounding paper grain and table gridlines!).
-    Falls back to a tight inset rectangle if segmentation finds almost no ink.
+    (works on white paper, cream scans, AND colored/gradient banners while preserving table borders!).
     """
     rgb = img.convert("RGB")
     w, h = rgb.size
@@ -477,14 +548,13 @@ def create_text_stroke_mask(
 
     bg_rgb = estimate_border_color(rgb, (x1, y1, x2, y2))
     patch = np.asarray(rgb.crop((x1, y1, x2, y2)))
-    ink_mask, _ = _segment_ink_in_patch(patch, bg_rgb)
+    ink_mask, _, _ = _segment_ink_in_patch(patch, bg_rgb)
 
     full_mask = np.zeros((h, w), dtype=np.uint8)
     ink_pixels = int(np.count_nonzero(ink_mask))
     patch_area = max(1, (x2 - x1) * (y2 - y1))
 
     if ink_pixels < 6 or (ink_pixels / patch_area) > 0.85:
-        # Fallback to slightly inset rect if box is blank or solid block
         full_mask[y1:y2, x1:x2] = 255
         return Image.fromarray(full_mask, mode="L")
 
@@ -493,9 +563,78 @@ def create_text_stroke_mask(
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
         ink_mask = cv2.dilate(ink_mask, kernel, iterations=1)
 
-    # Keep mask strictly inside the selected box so neighboring lines/table borders stay untouched
     full_mask[y1:y2, x1:x2] = ink_mask
     return Image.fromarray(full_mask, mode="L")
+
+
+def _rotate_mask_ccw(mask_u8: np.ndarray, angle_ccw: float) -> np.ndarray:
+    """Rotate a binary mask counter-clockwise by `angle_ccw` degrees (expanded to avoid clipping)."""
+    h, w = mask_u8.shape[:2]
+    cx, cy = w / 2.0, h / 2.0
+    mat = cv2.getRotationMatrix2D((cx, cy), angle_ccw, 1.0)
+    cos_v = abs(mat[0, 0])
+    sin_v = abs(mat[0, 1])
+    nw = max(w, int(math.ceil(h * sin_v + w * cos_v)))
+    nh = max(h, int(math.ceil(h * cos_v + w * sin_v)))
+    mat[0, 2] += nw / 2.0 - cx
+    mat[1, 2] += nh / 2.0 - cy
+    return cv2.warpAffine(mask_u8, mat, (nw, nh), flags=cv2.INTER_NEAREST, borderValue=0)
+
+
+def estimate_text_angle_cv(ink_mask_u8: np.ndarray, max_deg: float = 22.0) -> float:
+    """Detect clockwise tilt/skew angle (degrees) of text strokes inside `ink_mask_u8`
+    via horizontal projection-profile variance maximization (robust even on 1-line tilted text!).
+    Returns 0.0 for straight horizontal text; positive angle = tilted clockwise (downward left->right).
+    """
+    ys, xs = np.nonzero(ink_mask_u8)
+    if len(xs) < 40:
+        return 0.0
+    ink_w = int(xs.max() - xs.min() + 1)
+    ink_h = int(ys.max() - ys.min() + 1)
+    # Need a reasonably wide line to distinguish tilt from tall letters
+    if ink_w < max(36, int(ink_h * 1.45)):
+        return 0.0
+
+    # Crop tightly around ink for fast deskew search
+    sub = ink_mask_u8[int(ys.min()) : int(ys.max()) + 1, int(xs.min()) : int(xs.max()) + 1]
+    # Downscale if huge so search takes < 3ms
+    sh, sw = sub.shape[:2]
+    if sw > 360:
+        sc = 360.0 / sw
+        sub = cv2.resize(sub, (360, max(8, int(round(sh * sc)))), interpolation=cv2.INTER_NEAREST)
+
+    def _score(deg_cw: float) -> float:
+        # Rotating counter-clockwise by +deg_cw deskews a clockwise-tilted +deg_cw line to 0°!
+        rot = _rotate_mask_ccw(sub, deg_cw) if abs(deg_cw) > 0.05 else sub
+        proj = (rot > 0).sum(axis=1).astype(np.float32)
+        return float(np.sum(proj * proj))
+
+    score0 = _score(0.0)
+    best_ang = 0.0
+    best_sc = score0
+
+    # Coarse sweep (-max_deg .. +max_deg step 1.0°)
+    ang = -max_deg
+    while ang <= max_deg + 1e-6:
+        sc = _score(ang)
+        if sc > best_sc:
+            best_sc = sc
+            best_ang = ang
+        ang += 1.0
+
+    # Fine sweep (+/- 1.0° step 0.25°)
+    if abs(best_ang) >= 0.5:
+        for delta in (-0.75, -0.5, -0.25, 0.25, 0.5, 0.75):
+            cand = best_ang + delta
+            sc = _score(cand)
+            if sc > best_sc:
+                best_sc = sc
+                best_ang = cand
+
+    # Require meaningful improvement over 0° so straight documents never get spurious tilt
+    if abs(best_ang) < 1.2 or best_sc < score0 * 1.06:
+        return 0.0
+    return round(float(best_ang), 1)
 
 
 def _estimate_line_baseline_from_mask(line_mask_u8: np.ndarray, line_top_y: int) -> float:
@@ -511,7 +650,6 @@ def _estimate_line_baseline_from_mask(line_mask_u8: np.ndarray, line_top_y: int)
     if peak <= 0:
         return float(line_top_y + lh * 0.8)
 
-    # Search from bottom upward through lower 42% of the line to find where strong body rows start
     search_start = int(lh * 0.55)
     body_thresh = max(2.0, peak * 0.34)
     baseline_rel = lh - 1
@@ -522,6 +660,35 @@ def _estimate_line_baseline_from_mask(line_mask_u8: np.ndarray, line_top_y: int)
     return float(line_top_y + baseline_rel)
 
 
+def _binary_search_size_by_metric(
+    font_name: str,
+    ref_line: str,
+    target_val: float,
+    measure_width: bool,
+    bold: bool = False,
+    italic: bool = False,
+) -> int:
+    dummy = Image.new("L", (16, 16), 0)
+    draw = ImageDraw.Draw(dummy)
+    lo, hi = 6, 300
+    best_sz = 16
+    best_err = 1e9
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        fnt = load_pil_font(font_name, mid, bold=bold, italic=italic)
+        bb = draw.textbbox((0, 0), ref_line, font=fnt)
+        val = max(1.0, float((bb[2] - bb[0]) if measure_width else (bb[3] - bb[1])))
+        err = abs(val - target_val)
+        if err < best_err:
+            best_err = err
+            best_sz = mid
+        if val < target_val:
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return max(6, min(300, best_sz))
+
+
 def fit_font_size_to_ink_height(
     font_name: str,
     target_ink_h: float,
@@ -530,46 +697,104 @@ def fit_font_size_to_ink_height(
     italic: bool = False,
     target_ink_w: Optional[float] = None,
 ) -> int:
-    """Calibrate exact PIL font size (px) so rendered ink height matches measured `target_ink_h`."""
+    """Calibrate exact PIL font size (px) using DUAL height + width verification so
+    a noisy box, nearby barcode, or tilt can NEVER cause oversized text explosion!
+    """
     if target_ink_h <= 3.0:
         return 14
 
     ref_line = (sample_text or "").strip().splitlines()[0].strip() if sample_text and sample_text.strip() else "Hộg"
     ref_line = unicodedata.normalize("NFC", ref_line)
 
-    dummy = Image.new("L", (16, 16), 0)
-    draw = ImageDraw.Draw(dummy)
+    size_h = _binary_search_size_by_metric(
+        font_name, ref_line, target_ink_h, measure_width=False, bold=bold, italic=italic
+    )
 
-    lo, hi = 6, 300
-    best_sz = max(8, min(260, int(round(target_ink_h * 1.15))))
-    best_err = 1e9
+    # Dual width verification whenever we know a multi-character original line!
+    if target_ink_w is not None and target_ink_w > 12.0 and len(ref_line) >= 3:
+        size_w = _binary_search_size_by_metric(
+            font_name, ref_line, target_ink_w, measure_width=True, bold=bold, italic=italic
+        )
+        # Hard anti-explosion clamp: if height estimate exceeds width estimate significantly
+        # (e.g. stray graphic/barcode or residual tilt inflated ink height), trust width!
+        if size_h > size_w * 1.16:
+            return max(6, min(300, int(round(size_w * 1.02))))
+        if 0.80 <= (size_w / max(1.0, float(size_h))) <= 1.25:
+            return max(6, min(300, int(round(0.55 * size_h + 0.45 * size_w))))
 
-    while lo <= hi:
-        mid = (lo + hi) // 2
-        fnt = load_pil_font(font_name, mid, bold=bold, italic=italic)
-        bb = draw.textbbox((0, 0), ref_line, font=fnt)
-        rendered_h = max(1.0, float(bb[3] - bb[1]))
-        err = abs(rendered_h - target_ink_h)
-        if err < best_err:
-            best_err = err
-            best_sz = mid
-        if rendered_h < target_ink_h:
-            lo = mid + 1
-        else:
-            hi = mid - 1
+    return max(6, min(300, size_h))
 
-    # Cross-check with ink width when we have a multi-character known line (prevents accent overshoot)
-    if target_ink_w is not None and target_ink_w > 12.0 and len(ref_line) >= 4:
-        fnt = load_pil_font(font_name, best_sz, bold=bold, italic=italic)
-        bb = draw.textbbox((0, 0), ref_line, font=fnt)
-        rw = max(1.0, float(bb[2] - bb[0]))
-        ratio = target_ink_w / rw
-        # Gently nudge if height estimate is significantly off from width match (e.g. noisy diacritic)
-        if 0.72 <= ratio <= 1.35 and abs(ratio - 1.0) > 0.12:
-            blended_sz = int(round(best_sz * (0.65 + 0.35 * ratio)))
-            best_sz = max(6, min(300, blended_sz))
 
-    return max(6, min(300, best_sz))
+def _segment_horizontal_bands(mask_u8: np.ndarray) -> List[Tuple[int, int]]:
+    """Find contiguous non-empty horizontal bands in a binary mask, merging only diacritic fragments."""
+    h = mask_u8.shape[0]
+    row_has_ink = (mask_u8 > 0).any(axis=1)
+    raw_spans: List[Tuple[int, int]] = []
+    in_run = False
+    run_start = 0
+    for r, active in enumerate(row_has_ink):
+        if active and not in_run:
+            in_run = True
+            run_start = r
+        elif not active and in_run:
+            in_run = False
+            raw_spans.append((run_start, r))
+    if in_run:
+        raw_spans.append((run_start, h))
+
+    if not raw_spans:
+        return []
+
+    max_span_h = max(e - s for s, e in raw_spans)
+    merge_gap = max(2, min(10, int(round(max_span_h * 0.25))))
+    merged: List[Tuple[int, int]] = []
+    for st_r, en_r in raw_spans:
+        if merged:
+            prev_s, prev_e = merged[-1]
+            gap = st_r - prev_e
+            prev_h = prev_e - prev_s
+            cur_h = en_r - st_r
+            # Merge ONLY if gap is tiny OR one of the two pieces is a thin diacritic cap/dot!
+            is_diacritic_pair = (min(prev_h, cur_h) <= max(6, int(max_span_h * 0.36))) and (gap <= merge_gap)
+            if gap <= max(2, merge_gap // 2) or is_diacritic_pair:
+                merged[-1] = (prev_s, en_r)
+                continue
+        merged.append((st_r, en_r))
+
+    valid = [(s, e) for s, e in merged if (e - s) >= 4]
+    return valid or [(raw_spans[0][0], raw_spans[-1][1])]
+
+
+def _pick_best_single_text_band(mask_u8: np.ndarray, bands: List[Tuple[int, int]]) -> Tuple[int, int]:
+    """When known text is 1 line but multiple distinct bands exist (e.g. a barcode bottom or
+    neighboring line leaked into the top/bottom of `box`), pick the TRUE target text band
+    instead of blindly merging them into a 2.5x giant height!
+    """
+    if len(bands) == 1:
+        return bands[0]
+    h, w = mask_u8.shape[:2]
+    cy_mid = h * 0.5
+    best_band = bands[0]
+    best_score = -1e9
+    for s_r, e_r in bands:
+        band_m = mask_u8[s_r:e_r, :]
+        _, xs = np.nonzero(band_m)
+        if len(xs) == 0:
+            continue
+        span_w = float(xs.max() - xs.min() + 1)
+        span_h = float(e_r - s_r)
+        fill_density = float(len(xs)) / max(1.0, span_w * span_h)
+        # Penalize bands touching extreme top/bottom edge (often leaked barcode/neighbor line!)
+        edge_penalty = 0.72 if (s_r <= 1 or e_r >= h - 1) else 1.0
+        # Penalize hyper-dense solid bars/barcodes (normal text fill density is ~0.18..0.55)
+        density_factor = 0.65 if fill_density > 0.68 else 1.0
+        dist_center = abs(((s_r + e_r) * 0.5) - cy_mid) / max(1.0, h)
+        center_bonus = 1.0 - 0.55 * dist_center
+        score = span_w * edge_penalty * density_factor * center_bonus
+        if score > best_score:
+            best_score = score
+            best_band = (s_r, e_r)
+    return best_band
 
 
 def analyze_box_typography_cv(
@@ -581,13 +806,9 @@ def analyze_box_typography_cv(
     italic: bool = False,
 ) -> Dict[str, Any]:
     """Measure TRUE typography metrics directly from image pixels inside `box`:
-    - `bg_color_hex`: outlier-rejected perimeter paper/background color
-    - `text_color_hex`: pure core ink color (eliminates anti-aliasing washout)
-    - `ink_box`: tight bounding box of the actual text strokes inside `box`
-    - `baseline_y`: exact detected baseline Y (single-line) & `line_baselines`
-    - `font_size_px`: PIL font size calibrated against actual measured ink height
-    - `alignment`: inferred alignment inside `box`
-    - `est_noise`, `est_blur`: local scan texture characteristics for realism blending
+    - Interior 2-cluster CIELAB K-means bg/ink separation (handles white-on-gold banners & colored ink!)
+    - Automatic deskew angle detection (`rotation_deg`) so tilted cards/photos measure exact letter height!
+    - Anti-barcode / anti-neighbor band selection + strict height+width dual font-size calibration!
     """
     rgb_img = img.convert("RGB")
     w, h = rgb_img.size
@@ -597,13 +818,11 @@ def analyze_box_typography_cv(
     bh = max(1, y2 - y1)
     bw = max(1, x2 - x1)
 
-    bg_rgb = estimate_border_color(rgb_img, (x1, y1, x2, y2))
-    bg_hex = rgb_to_hex(bg_rgb)
-
+    border_bg = estimate_border_color(rgb_img, (x1, y1, x2, y2))
     patch = np.asarray(rgb_img.crop((x1, y1, x2, y2)))
-    ink_mask, delta_e = _segment_ink_in_patch(patch, bg_rgb)
+    ink_mask, delta_e, det_bg_rgb = _segment_ink_in_patch(patch, border_bg)
+    bg_hex = rgb_to_hex(det_bg_rgb)
 
-    # Estimate local paper noise std from background pixels
     bg_pixels_mask = ink_mask == 0
     if int(np.count_nonzero(bg_pixels_mask)) >= 20:
         bg_vals = patch[bg_pixels_mask].astype(np.float32)
@@ -622,13 +841,40 @@ def analyze_box_typography_cv(
             "baseline_y": None,
             "line_baselines": [],
             "line_count": 1,
-            "font_size_px": max(10, min(220, int(round(bh * 0.62)))),
+            "font_size_px": max(10, min(220, int(round(bh * 0.58)))),
             "alignment": "left",
+            "rotation_deg": 0.0,
             "est_noise": est_noise,
             "est_blur": 0.0,
         }
 
-    # --- 1. Pure Ink Core Color (top 25% strongest Delta-E ink pixels, rejecting anti-aliasing edges) ---
+    # --- 1. Detect Tilt / Skew Angle FIRST so tilted cards measure true letter height! ---
+    known_lines = [ln.strip() for ln in (known_text or "").splitlines() if ln.strip()]
+    det_angle = estimate_text_angle_cv(ink_mask) if len(known_lines) <= 1 else 0.0
+
+    # --- 2. Deskew mask for accurate band/height/width measurement ---
+    if abs(det_angle) >= 1.2:
+        meas_mask = _rotate_mask_ccw(ink_mask, det_angle)
+    else:
+        meas_mask = ink_mask
+
+    valid_spans = _segment_horizontal_bands(meas_mask)
+    if not valid_spans:
+        valid_spans = [(0, meas_mask.shape[0])]
+
+    if len(known_lines) == 1 and len(valid_spans) > 1:
+        # Pick the strongest true text band (do NOT merge stray barcode or neighboring line!)
+        chosen_band = _pick_best_single_text_band(meas_mask, valid_spans)
+        valid_spans = [chosen_band]
+        # If 0° (unrotated), restrict original ink_mask to chosen_band so ink color & ink_box exclude barcode!
+        if abs(det_angle) < 1.2:
+            filtered_mask = np.zeros_like(ink_mask)
+            filtered_mask[chosen_band[0] : chosen_band[1], :] = ink_mask[chosen_band[0] : chosen_band[1], :]
+            if int(np.count_nonzero(filtered_mask)) >= 6:
+                ink_mask = filtered_mask
+                ys, xs = np.nonzero(ink_mask)
+
+    # --- 3. Pure Ink Core Color (top 25% strongest Delta-E ink pixels, rejecting anti-aliasing edges) ---
     ink_de = delta_e[ys, xs]
     ink_rgb_all = patch[ys, xs]
     core_thresh = float(np.percentile(ink_de, 75))
@@ -639,60 +885,28 @@ def analyze_box_typography_cv(
     text_rgb = (int(round(med_ink[0])), int(round(med_ink[1])), int(round(med_ink[2])))
     text_hex = rgb_to_hex(text_rgb)
 
-    # --- 2. Tight Ink Bounding Box in full image coords ---
+    # --- 4. Tight Ink Bounding Box in full image coords ---
     ix1_rel, ix2_rel = int(xs.min()), int(xs.max()) + 1
     iy1_rel, iy2_rel = int(ys.min()), int(ys.max()) + 1
     ink_box = (x1 + ix1_rel, y1 + iy1_rel, x1 + ix2_rel, y1 + iy2_rel)
 
-    # --- 3. Line Segmentation via Horizontal Ink Projection ---
-    row_has_ink = (ink_mask > 0).any(axis=1)
-    line_spans: List[Tuple[int, int]] = []
-    in_run = False
-    run_start = 0
-    for r, active in enumerate(row_has_ink):
-        if active and not in_run:
-            in_run = True
-            run_start = r
-        elif not active and in_run:
-            in_run = False
-            line_spans.append((run_start, r))
-    if in_run:
-        line_spans.append((run_start, len(row_has_ink)))
-
-    # Merge tiny vertical gaps caused by Vietnamese diacritics floating above letters!
-    total_ink_h = max(1, iy2_rel - iy1_rel)
-    merge_gap = max(3, int(round(min(total_ink_h * 0.22, 14))))
-    merged_spans: List[Tuple[int, int]] = []
-    for st_r, en_r in line_spans:
-        if merged_spans and (st_r - merged_spans[-1][1]) <= merge_gap:
-            prev_s, prev_e = merged_spans[-1]
-            # Merge if previous fragment was thin (likely diacritic) OR gap is very small
-            if (prev_e - prev_s) <= max(6, int(total_ink_h * 0.28)) or (st_r - prev_e) <= max(2, merge_gap // 2):
-                merged_spans[-1] = (prev_s, en_r)
-                continue
-        merged_spans.append((st_r, en_r))
-
-    # Filter out microscopic 1-2px dust specks
-    valid_spans = [(s, e) for s, e in merged_spans if (e - s) >= 4]
-    if not valid_spans:
-        valid_spans = [(iy1_rel, iy2_rel)]
-
-    # If known_text has a known line count and it's 1 line, collapse spans into one clean line
-    known_lines = [ln.strip() for ln in (known_text or "").splitlines() if ln.strip()]
-    if len(known_lines) == 1 and len(valid_spans) > 1:
-        valid_spans = [(valid_spans[0][0], valid_spans[-1][1])]
-
+    # --- 5. Measure True Deskewed Height, Width & Baseline ---
     line_baselines: List[float] = []
     line_heights: List[float] = []
+    line_widths: List[float] = []
     for s_r, e_r in valid_spans:
-        sub_mask = ink_mask[s_r:e_r, :]
-        line_baselines.append(_estimate_line_baseline_from_mask(sub_mask, y1 + s_r))
+        sub_mask = meas_mask[s_r:e_r, :]
+        _, sxs = np.nonzero(sub_mask)
+        lw_m = float(sxs.max() - sxs.min() + 1) if len(sxs) > 0 else float(ix2_rel - ix1_rel)
+        line_widths.append(lw_m)
         line_heights.append(float(e_r - s_r))
+        if abs(det_angle) < 1.2:
+            line_baselines.append(_estimate_line_baseline_from_mask(sub_mask, y1 + s_r))
 
-    # --- 4. Font Size Calibration ---
-    primary_h = line_heights[0] if line_heights else float(total_ink_h)
-    primary_w = float(ix2_rel - ix1_rel) if len(valid_spans) == 1 else None
+    primary_h = line_heights[0] if line_heights else float(max(1, iy2_rel - iy1_rel))
+    primary_w = line_widths[0] if (len(valid_spans) == 1 and line_widths) else None
     sample_line = known_lines[0] if known_lines else ""
+
     calibrated_size = fit_font_size_to_ink_height(
         font_name=font_name,
         target_ink_h=primary_h,
@@ -702,7 +916,7 @@ def analyze_box_typography_cv(
         target_ink_w=primary_w,
     )
 
-    # --- 5. Alignment Heuristic inside selection box ---
+    # --- 6. Alignment Heuristic inside selection box ---
     left_gap = ix1_rel
     right_gap = max(0, bw - ix2_rel)
     if left_gap > bw * 0.12 and right_gap > bw * 0.12 and abs(left_gap - right_gap) <= max(14, bw * 0.14):
@@ -712,8 +926,7 @@ def analyze_box_typography_cv(
     else:
         align = "left"
 
-    # --- 6. Optical softness estimation (for optional scan realism) ---
-    # Measure ratio of transition pixels vs core pixels on delta_e
+    # --- 7. Optical softness estimation (for optional scan realism) ---
     mid_band = int(np.count_nonzero((delta_e >= 12.0) & (delta_e < core_thresh * 0.85)))
     soft_ratio = mid_band / max(1, len(xs))
     est_blur = round(min(0.9, max(0.0, (soft_ratio - 0.55) * 0.65)), 2) if paper_noise >= 1.8 else 0.0
@@ -723,11 +936,12 @@ def analyze_box_typography_cv(
         "bg_color_hex": bg_hex,
         "text_color_hex": text_hex,
         "ink_box": ink_box,
-        "baseline_y": line_baselines[0] if len(line_baselines) == 1 else None,
+        "baseline_y": line_baselines[0] if (len(line_baselines) == 1 and abs(det_angle) < 1.2) else None,
         "line_baselines": line_baselines,
         "line_count": len(valid_spans),
         "font_size_px": calibrated_size,
         "alignment": align,
+        "rotation_deg": det_angle,
         "est_noise": est_noise,
         "est_blur": est_blur,
     }
@@ -1068,8 +1282,8 @@ def render_text_on_image(
 
     # 1. Clean background behind old text
     if bg_mode == "stroke_inpaint":
-        mask = create_text_stroke_mask(base, box, dilate_px=2)
-        cleaned = local_inpaint(base, mask, method="telea", radius=4)
+        mask = create_text_stroke_mask(base, box, dilate_px=3)
+        cleaned = local_inpaint(base, mask, method="telea", radius=5)
         base = blend_inpainted_region(base, cleaned, mask, feather_px=1)
     elif bg_mode == "inpaint":
         mask = create_rect_mask(base.width, base.height, box, expand_px=1)
@@ -1122,6 +1336,15 @@ def render_text_on_image(
 
     pad = max(24, int(eff_size * ss * 0.7))
     hl_pad_ss = max(0, int(round(highlight_pad_px * ss)))
+
+    # Never apply Multiply blend to light text (e.g. white text on gold/dark banner would vanish!)
+    eff_ink_blend = ink_blend
+    if eff_ink_blend.lower() == "multiply":
+        ink_luma = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]
+        bg_ref_rgb = hex_to_rgb(bg_color_hex) if bg_color_hex else estimate_border_color(base, box)
+        bg_luma = 0.299 * bg_ref_rgb[0] + 0.587 * bg_ref_rgb[1] + 0.114 * bg_ref_rgb[2]
+        if ink_luma >= bg_luma - 25.0 or ink_luma > 165.0:
+            eff_ink_blend = "normal"
 
     if use_exact_baseline:
         # Render single line directly anchored at exact typographic baseline ("ls")!
@@ -1185,7 +1408,7 @@ def render_text_on_image(
 
         paste_x = int(round(target_left - ink_left_in_layer))
         paste_y = int(round((float(baseline_y) + offset_y) - (baseline_y_ss / ss)))
-        return _safe_composite_layer(base, txt_layer, paste_x, paste_y, blend_mode=ink_blend)
+        return _safe_composite_layer(base, txt_layer, paste_x, paste_y, blend_mode=eff_ink_blend)
 
     # Multi-line OR rotated OR no baseline: draw with exact bearing compensation (zero top-bearing drift!)
     canvas_w = int(math.ceil(tw)) + (pad + hl_pad_ss) * 2
@@ -1245,18 +1468,37 @@ def render_text_on_image(
     txt_layer = _apply_scan_realism_to_layer(txt_layer, realism_blur, realism_grain, seed=(x1 * 31 + y1))
 
     content_w = tw / ss
-    if align == "center":
-        anchor_cx = rx1 + rbw / 2.0 + offset_x
-    elif align == "right":
-        anchor_cx = (rx2 if ink_box is not None else x2 - padding_px) - content_w / 2.0 + offset_x
+    content_h = th / ss
+    if abs(rotation_deg) > 0.5:
+        rad = math.radians(rotation_deg)
+        cos_a, sin_a = math.cos(rad), math.sin(rad)
+        cx0 = rx1 + rbw / 2.0
+        cy0 = ry1 + rbh / 2.0
+        orig_len = max(1.0, (rbw - content_h * abs(sin_a)) / max(0.25, abs(cos_a)))
+        if align == "center":
+            anchor_cx = cx0 + offset_x
+            anchor_cy = cy0 + offset_y
+        elif align == "right":
+            delta = (orig_len - content_w) / 2.0
+            anchor_cx = cx0 + cos_a * delta + offset_x
+            anchor_cy = cy0 + sin_a * delta + offset_y
+        else:
+            delta = (content_w - orig_len) / 2.0
+            anchor_cx = cx0 + cos_a * delta + offset_x
+            anchor_cy = cy0 + sin_a * delta + offset_y
     else:
-        anchor_cx = (rx1 if ink_box is not None else x1 + padding_px) + content_w / 2.0 + offset_x
+        if align == "center":
+            anchor_cx = rx1 + rbw / 2.0 + offset_x
+        elif align == "right":
+            anchor_cx = (rx2 if ink_box is not None else x2 - padding_px) - content_w / 2.0 + offset_x
+        else:
+            anchor_cx = (rx1 if ink_box is not None else x1 + padding_px) + content_w / 2.0 + offset_x
+        anchor_cy = ry1 + rbh / 2.0 + offset_y
 
-    anchor_cy = ry1 + rbh / 2.0 + offset_y
     paste_x = int(round(anchor_cx - final_w / 2.0))
     paste_y = int(round(anchor_cy - final_h / 2.0))
 
-    return _safe_composite_layer(base, txt_layer, paste_x, paste_y, blend_mode=ink_blend)
+    return _safe_composite_layer(base, txt_layer, paste_x, paste_y, blend_mode=eff_ink_blend)
 
 
 def batch_render_text_items(

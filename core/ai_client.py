@@ -845,6 +845,9 @@ Note: Official Vietnamese documents/contracts/forms most often use "Times New Ro
         italic=is_italic,
     )
 
+    cv_rot = float(cv_info.get("rotation_deg", 0.0))
+    eff_rot = cv_rot if abs(cv_rot) >= 1.2 else rot
+
     align = str(data.get("alignment", cv_info["alignment"])).lower()
     if align not in ("left", "center", "right"):
         align = cv_info["alignment"]
@@ -859,7 +862,7 @@ Note: Official Vietnamese documents/contracts/forms most often use "Times New Ro
         "text_color_hex": str(cv_info["text_color_hex"]),
         "bg_color_hex": str(cv_info["bg_color_hex"]),
         "alignment": align,
-        "rotation_deg": rot,
+        "rotation_deg": eff_rot,
         "ink_box": cv_info["ink_box"],
         "baseline_y": cv_info["baseline_y"],
         "est_noise": cv_info["est_noise"],
@@ -1007,6 +1010,21 @@ def _calibrate_box2d_ops(
         if align not in ("left", "center", "right"):
             align = cv_info["alignment"]
 
+        try:
+            ai_rot = max(-45.0, min(45.0, float(op.get("rotation_deg", 0.0))))
+        except Exception:
+            ai_rot = 0.0
+        cv_rot = float(cv_info.get("rotation_deg", 0.0))
+        eff_rot = cv_rot if abs(cv_rot) >= 1.2 else (ai_rot if abs(ai_rot) >= 1.2 else 0.0)
+
+        from core.image_ops import hex_to_rgb as _h2r
+
+        ir, ig, ib = _h2r(text_hex)
+        br, bg_c, bb_c = _h2r(cv_info["bg_color_hex"])
+        ink_luma = 0.299 * ir + 0.587 * ig + 0.114 * ib
+        bg_luma = 0.299 * br + 0.587 * bg_c + 0.114 * bb_c
+        use_mult = cv_info["est_noise"] >= 1.5 and (ink_luma < bg_luma - 30.0) and (ink_luma < 155.0)
+
         calibrated.append(
             {
                 "id": idx,
@@ -1025,14 +1043,27 @@ def _calibrate_box2d_ops(
                 "text_color_hex": text_hex,
                 "bg_color_hex": cv_info["bg_color_hex"],
                 "align": align,
+                "rotation_deg": round(eff_rot, 1),
                 "bg_mode": "stroke_inpaint",
-                "ink_blend": "multiply" if cv_info["est_noise"] >= 1.5 else "normal",
+                "ink_blend": "multiply" if use_mult else "normal",
                 "realism_blur": cv_info["est_blur"],
                 "realism_grain": cv_info["est_noise"],
                 "reason": str(op.get("reason", "")),
                 "source": source_tag,
             }
         )
+
+    # Consensus tilt propagation across a tilted card/document
+    tilted_vals = [float(o["rotation_deg"]) for o in calibrated if abs(float(o.get("rotation_deg", 0.0))) >= 1.5]
+    if len(tilted_vals) >= 2:
+        med_tilt = round(float(np.median(tilted_vals)), 1)
+        same_sign = [v for v in tilted_vals if (v * med_tilt > 0) and abs(v - med_tilt) <= 4.5]
+        if len(same_sign) >= 2:
+            for o in calibrated:
+                if abs(float(o.get("rotation_deg", 0.0))) < 1.2:
+                    o["rotation_deg"] = med_tilt
+                    o["baseline_y"] = None
+
     return calibrated
 
 
@@ -1065,6 +1096,7 @@ Locate EVERY text region on the image that must be edited or erased to fulfill t
 Return ONLY a valid JSON object with this exact schema:
 {{
   "summary": "<short Vietnamese summary of what will be changed>",
+  "is_complex_graphic": <true if the image is a tilted/perspective photo, poster, decorative card, or has gradient banners/3D shading where native AI image editing preserves visual realism better than flat text overlay; false for flat white/paper documents>,
   "needs_visual_ai": <true ONLY if the command is mainly a non-text visual edit like removing a stamp, signature, photo object, watermark, stain, or whitening background; otherwise false>,
   "visual_prompt": "<detailed English instruction for image editing if needs_visual_ai is true, else empty string>",
   "operations": [
@@ -1077,6 +1109,7 @@ Return ONLY a valid JSON object with this exact schema:
       "bold": <true or false>,
       "italic": <true or false>,
       "align": "<left, center, or right>",
+      "rotation_deg": <float clockwise tilt angle in degrees of this text line, e.g. 0.0 if horizontal, +7.5 if tilted downward left-to-right, -5.0 if tilted upward>,
       "override_color_hex": "<optional '#RRGGBB' ONLY if user explicitly requested a new text color, otherwise null>",
       "reason": "<brief Vietnamese explanation>"
     }}
@@ -1085,7 +1118,8 @@ Return ONLY a valid JSON object with this exact schema:
 
 CRITICAL bounding box rules:
 - `box_2d` MUST be `[ymin, xmin, ymax, xmax]` normalized to integers in `[0, 1000]` (0=top/left, 1000=bottom/right).
-- Wrap `box_2d` tightly around ONLY the exact target text/number/phrase being changed."""
+- Wrap `box_2d` STRICTLY tightly around ONLY the exact value/words being replaced!
+- NEVER include preceding labels (e.g. do NOT include 'Ngày sinh:', 'Trường:', 'Chuyên ngành:', 'GPA tích lũy:' if only the value after the colon changes!), NEVER include nearby barcodes, icons, stars, or neighboring lines!"""
 
     data, meta = _run_vision_json_smart(
         api_keys=api_key,
@@ -1107,6 +1141,7 @@ CRITICAL bounding box rules:
 
     return {
         "summary": str(data.get("summary", "Đã lập kế hoạch chỉnh sửa")),
+        "is_complex_graphic": bool(data.get("is_complex_graphic", False)),
         "needs_visual_ai": bool(data.get("needs_visual_ai", False)),
         "visual_prompt": str(data.get("visual_prompt", "")),
         "operations": calibrated_ops,
@@ -1344,9 +1379,13 @@ def execute_visual_command_gemini(
 
     orig_png = _pil_to_png_bytes(send_img)
     prompt = (
-        "You are a professional document and photo restoration studio. "
-        f"Apply ONLY this exact user instruction to the image: {instruction.strip()}. "
-        "Keep ALL other text, numbers, table lines, framing, aspect ratio, and layout 100% identical and sharp. "
+        "You are a master photo, graphic design, and Vietnamese document retouching engine. "
+        f"Apply ONLY this exact user instruction to the attached image:\n\"\"\"{instruction.strip()}\"\"\"\n\n"
+        "STRICT QUALITY RULES:\n"
+        "1. Match the EXACT original font family, font weight (bold/italic), font size, ink color, 3D tilt/perspective angle, and alignment of every edited text.\n"
+        "2. Render ALL Vietnamese diacritics (ă, â, đ, ê, ô, ơ, ư, sắc, huyền, hỏi, ngã, nặng) with 100% spelling accuracy.\n"
+        "3. Seamlessly preserve background gradients, gold/colored banners, decorative stars/icons, lighting, shadows, and paper grain behind edited text.\n"
+        "4. Keep ALL unmentioned text, numbers, logos, framing, aspect ratio, and layout 100% identical.\n"
         "Return ONLY the edited image."
     )
 

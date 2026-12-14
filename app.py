@@ -1612,9 +1612,10 @@ if selected_mode == "🤖 Ra lệnh AI (PDFSimpli)":
                 disabled=not bool(user_cmd.strip()),
             )
             run_vis_btn = btn_c2.button(
-                "🎨 Chỉnh Ảnh trực tiếp (Dấu / Nền)",
+                "🎨 AI Tái tạo ảnh tự nhiên",
                 width="stretch",
                 disabled=not bool(user_cmd.strip()),
+                help="Khuyên dùng cho ảnh chụp nghiêng, thẻ đồ họa, poster, nền chuyển sắc (gold/gradient) hoặc xóa con dấu/vết bẩn!",
             )
 
         # --- Handler: AI Proposed Image Placement (+ optional combined text edit!) ---
@@ -1719,6 +1720,7 @@ if selected_mode == "🤖 Ra lệnh AI (PDFSimpli)":
                     st.session_state.cmd_plan_ops = resolved_ops
                     st.session_state.cmd_plan_rev += 1
                     st.session_state.cmd_needs_visual = bool(plan.get("needs_visual_ai", False))
+                    st.session_state.cmd_is_complex = bool(plan.get("is_complex_graphic", False))
                     st.session_state.cmd_visual_prompt = plan.get("visual_prompt", "")
                     st.session_state.cmd_visual_preview = None
 
@@ -1952,25 +1954,32 @@ if selected_mode == "🤖 Ra lệnh AI (PDFSimpli)":
             st.markdown(f"#### 📋 Kế hoạch sửa chữ ({len(plan_ops)} thao tác)")
             if st.session_state.cmd_plan_summary:
                 st.caption(f"📝 {st.session_state.cmd_plan_summary}")
+            if st.session_state.get("cmd_is_complex") and user_cmd.strip():
+                st.info(
+                    "💡 Ảnh này có góc nghiêng hoặc nền đồ họa chuyển sắc — nếu muốn ảnh tiệp tự nhiên tuyệt đối (giữ nguyên ánh sáng, bóng đổ, phối cảnh), "
+                    "hãy thử nút **🎨 AI Tái tạo ảnh tự nhiên** ngay phía trên!"
+                )
 
             for i, op in enumerate(plan_ops):
                 tag_act = "🧹 XÓA" if (op.get("action") == "erase" or not str(op.get("text", "")).strip()) else "✍️ SỬA"
                 old_s = str(op.get("old_text", ""))[:24]
                 new_s = str(op.get("text", ""))[:24]
                 with st.expander(f"#{i + 1} [{tag_act}] `{old_s}` → `{new_s or '(xóa)'}`", expanded=(len(plan_ops) <= 2)):
-                    oc1, oc2, oc3 = st.columns([1.0, 1.2, 1.0])
+                    oc1, oc2, oc3, oc4 = st.columns([0.9, 1.0, 0.9, 0.9])
                     op["enabled"] = oc1.checkbox("Áp dụng", value=bool(op.get("enabled", True)), key=f"cmd_en_{i}_{rev_tag}")
                     op["text_color_hex"] = oc2.color_picker("Màu mực", value=_safe_hex(op.get("text_color_hex"), "#111111"), key=f"cmd_tc_{i}_{rev_tag}")
                     op["font_size_px"] = oc3.number_input("Cỡ (px)", 6, 260, int(op.get("font_size_px", 20)), key=f"cmd_sz_{i}_{rev_tag}")
+                    op["rotation_deg"] = oc4.number_input("Xoay (°)", -45.0, 45.0, float(op.get("rotation_deg", 0.0)), step=0.5, key=f"cmd_rot_{i}_{rev_tag}")
 
                     op["text"] = st.text_input("Chữ mới (để trống = xóa)", value=str(op.get("text", "")), key=f"cmd_tx_{i}_{rev_tag}")
 
-                    of1, of2, of3, of4 = st.columns([1.8, 0.7, 0.7, 0.9])
+                    of1, of2, of3, of4, of5 = st.columns([1.6, 0.65, 0.65, 0.8, 0.8])
                     cur_f = op.get("font_name") if op.get("font_name") in fonts_list else fonts_list[0]
                     op["font_name"] = of1.selectbox("Font", fonts_list, index=fonts_list.index(cur_f), key=f"cmd_fn_{i}_{rev_tag}")
                     op["bold"] = of2.checkbox("Đậm", value=bool(op.get("bold", False)), key=f"cmd_b_{i}_{rev_tag}")
                     op["italic"] = of3.checkbox("Nghiêng", value=bool(op.get("italic", False)), key=f"cmd_it_{i}_{rev_tag}")
-                    op["offset_y"] = of4.number_input("Dịch Y", -60, 60, int(op.get("offset_y", 0)), key=f"cmd_oy_{i}_{rev_tag}")
+                    op["offset_x"] = of4.number_input("Dịch X", -100, 100, int(op.get("offset_x", 0)), key=f"cmd_ox_{i}_{rev_tag}")
+                    op["offset_y"] = of5.number_input("Dịch Y", -100, 100, int(op.get("offset_y", 0)), key=f"cmd_oy_{i}_{rev_tag}")
 
                     if op.get("reason"):
                         st.caption(f"💬 {op['reason']} • Nguồn khớp: `{op.get('source', 'cv')}`")

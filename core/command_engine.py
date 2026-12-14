@@ -313,7 +313,7 @@ def enrich_box_from_image_or_pdf(
         "text_color_hex": cv_meta["text_color_hex"],
         "bg_color_hex": cv_meta["bg_color_hex"],
         "align": cv_meta["alignment"],
-        "rotation_deg": 0.0,
+        "rotation_deg": float(cv_meta.get("rotation_deg", 0.0)),
         "ink_box": cv_meta["ink_box"],
         "baseline_y": cv_meta["baseline_y"],
         "est_noise": float(cv_meta["est_noise"]),
