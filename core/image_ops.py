@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import math
 import unicodedata
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -532,13 +532,144 @@ def _segment_ink_in_patch(
     return ink_mask, delta_e, fallback_bg
 
 
+def _filter_edge_cut_components(
+    ink_mask_u8: np.ndarray,
+    patch_rgb: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Filter out cut/truncated neighboring label characters touching the left/right edges
+    (e.g. trailing ':' or clipped letters from 'Ngày sinh:', 'Trường:', 'HỌC LỰC:')
+    and stray top/bottom edge slivers from adjacent lines, while preserving all target text.
+    """
+    h, w = ink_mask_u8.shape[:2]
+    total_px = int(np.count_nonzero(ink_mask_u8))
+    if h < 8 or w < 14 or total_px < 16:
+        return ink_mask_u8
+
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(ink_mask_u8, connectivity=8)
+    if num_labels <= 2:
+        return ink_mask_u8
+
+    interior_ids: List[int] = []
+    for cid in range(1, num_labels):
+        cx, cy, cw, ch, area = [int(v) for v in stats[cid]]
+        if area < 3:
+            continue
+        touches_lr = (cx <= 1) or (cx + cw >= w - 1)
+        touches_tb = (cy == 0) or (cy + ch >= h)
+        if not touches_lr and not touches_tb:
+            interior_ids.append(cid)
+
+    # Relaxed interior pool (not touching left/right edges) if vertical padding is tight
+    if not interior_ids:
+        for cid in range(1, num_labels):
+            cx, cy, cw, ch, area = [int(v) for v in stats[cid]]
+            if area < 3:
+                continue
+            if (cx > 1) and (cx + cw < w - 1):
+                interior_ids.append(cid)
+
+    if not interior_ids:
+        return ink_mask_u8
+
+    int_ws = [int(stats[cid, cv2.CC_STAT_WIDTH]) for cid in interior_ids]
+    int_hs = [int(stats[cid, cv2.CC_STAT_HEIGHT]) for cid in interior_ids]
+    int_areas = [int(stats[cid, cv2.CC_STAT_AREA]) for cid in interior_ids]
+    med_w = float(np.median(int_ws))
+    med_h = float(np.median(int_hs))
+    med_area = float(np.median(int_areas))
+
+    # Interior ink bounding x-span and dominant interior CIELAB color (from middle 70% horizontally)
+    int_mask = np.isin(labels, interior_ids)
+    int_ys, int_xs = np.nonzero(int_mask)
+    if len(int_xs) < 6:
+        return ink_mask_u8
+    int_x_min, int_x_max = int(int_xs.min()), int(int_xs.max())
+    int_y_min, int_y_max = int(int_ys.min()), int(int_ys.max())
+
+    core_lab: Optional[np.ndarray] = None
+    patch_lab: Optional[np.ndarray] = None
+    if patch_rgb is not None and patch_rgb.shape[:2] == (h, w):
+        patch_lab = cv2.cvtColor(patch_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+        mid_lo = int(round(w * 0.16))
+        mid_hi = int(round(w * 0.84))
+        core_sel = int_mask.copy()
+        if mid_hi - mid_lo >= 12:
+            mid_sel = np.zeros_like(int_mask)
+            mid_sel[:, mid_lo:mid_hi] = int_mask[:, mid_lo:mid_hi]
+            if int(np.count_nonzero(mid_sel)) >= 12:
+                core_sel = mid_sel
+        core_lab = np.median(patch_lab[core_sel], axis=0)
+
+    drop_ids: List[int] = []
+    edge_zone_w = max(6, int(round(w * 0.16)))
+
+    for cid in range(1, num_labels):
+        cx, cy, cw, ch, area = [int(v) for v in stats[cid]]
+        touches_left = cx <= 1
+        touches_right = (cx + cw) >= (w - 1)
+        near_left = (cx + cw) <= edge_zone_w
+        near_right = cx >= (w - edge_zone_w)
+        touches_top = cy == 0
+        touches_bot = (cy + ch) >= h
+
+        # 1. Left/Right edge-touching cut fragments (e.g. clipped letter or colon from adjacent label)
+        if touches_left or touches_right:
+            # Horizontal gap to nearest interior component
+            if touches_left:
+                gap = max(0, int_x_min - (cx + cw))
+            else:
+                gap = max(0, cx - int_x_max)
+
+            is_cut_narrow = cw <= max(4, int(round(med_w * 0.62)))
+            is_cut_small = area <= max(12, int(round(med_area * 0.55)))
+            has_word_gap = gap >= max(3, int(round(med_h * 0.20)))
+            touches_exact_border = (cx == 0) or (cx + cw >= w)
+
+            color_mismatch = False
+            if core_lab is not None and patch_lab is not None and area >= 4:
+                c_lab = np.median(patch_lab[labels == cid], axis=0)
+                if float(np.linalg.norm(c_lab - core_lab)) >= 25.0:
+                    color_mismatch = True
+
+            if color_mismatch or (touches_exact_border and (is_cut_narrow or is_cut_small or has_word_gap)) or (is_cut_narrow and has_word_gap):
+                drop_ids.append(cid)
+                continue
+
+        # 2. Near-edge colon/label fragment with sharply different ink color (e.g. black ':' beside blue/green/red value)
+        if (near_left or near_right) and core_lab is not None and patch_lab is not None and area >= 3:
+            c_lab = np.median(patch_lab[labels == cid], axis=0)
+            de_color = float(np.linalg.norm(c_lab - core_lab))
+            if de_color >= 28.0:
+                drop_ids.append(cid)
+                continue
+
+        # 3. Tiny clipped vertical slivers from neighboring lines touching top/bottom box border
+        if (touches_top or touches_bot) and not (touches_top and touches_bot):
+            if ch <= max(4, int(round(med_h * 0.38))):
+                v_gap = (int_y_min - (cy + ch)) if touches_top else (cy - int_y_max)
+                if v_gap >= 2:
+                    drop_ids.append(cid)
+                    continue
+
+    if not drop_ids:
+        return ink_mask_u8
+
+    cleaned = ink_mask_u8.copy()
+    cleaned[np.isin(labels, drop_ids)] = 0
+    rem_px = int(np.count_nonzero(cleaned))
+    # Safety guard: never wipe out the target text itself
+    if rem_px < max(10, int(round(total_px * 0.32))):
+        return ink_mask_u8
+    return cleaned
+
+
 def create_text_stroke_mask(
     img: Image.Image,
     box: Tuple[int, int, int, int],
     dilate_px: int = 3,
 ) -> Image.Image:
-    """Build a stroke-aware binary 'L' mask covering ONLY the text ink strokes inside `box`
-    (works on white paper, cream scans, AND colored/gradient banners while preserving table borders!).
+    """Build a stroke-aware binary 'L' mask covering ONLY the target text ink strokes inside `box`
+    (protects table borders AND filters cut edge characters from neighboring labels!).
     """
     rgb = img.convert("RGB")
     w, h = rgb.size
@@ -549,6 +680,7 @@ def create_text_stroke_mask(
     bg_rgb = estimate_border_color(rgb, (x1, y1, x2, y2))
     patch = np.asarray(rgb.crop((x1, y1, x2, y2)))
     ink_mask, _, _ = _segment_ink_in_patch(patch, bg_rgb)
+    ink_mask = _filter_edge_cut_components(ink_mask, patch_rgb=patch)
 
     full_mask = np.zeros((h, w), dtype=np.uint8)
     ink_pixels = int(np.count_nonzero(ink_mask))
@@ -565,6 +697,426 @@ def create_text_stroke_mask(
 
     full_mask[y1:y2, x1:x2] = ink_mask
     return Image.fromarray(full_mask, mode="L")
+
+
+def clean_text_background_smart(
+    img: Image.Image,
+    box: Tuple[int, int, int, int],
+    dilate_px: int = 3,
+) -> Image.Image:
+    """Smart stroke-aware background cleaner for v3.0:
+    - Filters out cut edge characters from adjacent labels before erasing.
+    - When the background inside `box` has low per-column linear residual variance
+      (solid paper, subtle shadow gradient, OR colored/gold gradient banners!), reconstructs
+      the erased strokes via vertical per-column linear interpolation from clean top/bottom
+      background strips + gentle smoothing — completely eliminating Telea smearing!
+    - Falls back automatically to OpenCV Telea inpainting on busy/textured photo backgrounds.
+    """
+    rgb = img.convert("RGB")
+    w, h = rgb.size
+    x1, y1, x2, y2 = box
+    x1, y1 = max(0, min(w - 1, int(x1))), max(0, min(h - 1, int(y1)))
+    x2, y2 = max(x1 + 1, min(w, int(x2))), max(y1 + 1, min(h, int(y2)))
+    bw, bh = x2 - x1, y2 - y1
+
+    border_bg = estimate_border_color(rgb, (x1, y1, x2, y2))
+    box_patch = np.asarray(rgb.crop((x1, y1, x2, y2)))
+    ink_mask, _, det_bg_rgb = _segment_ink_in_patch(box_patch, border_bg)
+    ink_mask = _filter_edge_cut_components(ink_mask, patch_rgb=box_patch)
+
+    ink_px = int(np.count_nonzero(ink_mask))
+    patch_area = max(1, bw * bh)
+    if ink_px < 4:
+        return rgb.copy()
+    if (ink_px / patch_area) > 0.85:
+        full_mask = create_rect_mask(w, h, (x1, y1, x2, y2), expand_px=1)
+        cleaned = local_inpaint(rgb, full_mask, method="telea", radius=5)
+        return blend_inpainted_region(rgb, cleaned, full_mask, feather_px=1)
+
+    if dilate_px > 0:
+        k = dilate_px * 2 + 1
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+        dil_box_mask = cv2.dilate(ink_mask, kernel, iterations=1)
+    else:
+        dil_box_mask = ink_mask.copy()
+
+    # Build vertically padded ROI so strokes near top/bottom of `box` still find clean gradient strips
+    pad_y = max(6, min(18, int(round(bh * 0.35))))
+    pad_x = 4
+    px1 = max(0, x1 - pad_x)
+    py1 = max(0, y1 - pad_y)
+    px2 = min(w, x2 + pad_x)
+    py2 = min(h, y2 + pad_y)
+    roi_w, roi_h = px2 - px1, py2 - py1
+
+    ox = x1 - px1
+    oy = y1 - py1
+    roi_rgb = np.asarray(rgb.crop((px1, py1, px2, py2))).astype(np.float32)
+    roi_lab = cv2.cvtColor(roi_rgb.astype(np.uint8), cv2.COLOR_RGB2LAB).astype(np.float32)
+
+    stroke_roi = np.zeros((roi_h, roi_w), dtype=np.uint8)
+    stroke_roi[oy : oy + bh, ox : ox + bw] = dil_box_mask
+
+    # Valid clean background inside `box` (strictly unmasked pixels inside box)
+    in_box_bg = np.zeros((roi_h, roi_w), dtype=bool)
+    in_box_bg[oy : oy + bh, ox : ox + bw] = (dil_box_mask == 0)
+
+    # Also allow outer vertical strip pixels ONLY if their CIELAB color matches the nearest interior bg
+    # (prevents bleeding across a banner border or sampling ink from an adjacent text line!)
+    valid_bg = in_box_bg.copy()
+    if int(np.count_nonzero(in_box_bg)) >= 12:
+        top_slice = in_box_bg[oy : oy + max(2, bh // 3), ox : ox + bw]
+        bot_slice = in_box_bg[oy + max(0, bh - max(2, bh // 3)) : oy + bh, ox : ox + bw]
+        all_bg_lab = roi_lab[in_box_bg]
+        top_ref_lab = (
+            np.median(roi_lab[oy : oy + max(2, bh // 3), ox : ox + bw][top_slice], axis=0)
+            if int(np.count_nonzero(top_slice)) >= 4
+            else np.median(all_bg_lab, axis=0)
+        )
+        bot_ref_lab = (
+            np.median(roi_lab[oy + max(0, bh - max(2, bh // 3)) : oy + bh, ox : ox + bw][bot_slice], axis=0)
+            if int(np.count_nonzero(bot_slice)) >= 4
+            else np.median(all_bg_lab, axis=0)
+        )
+        if oy > 0:
+            d_top = np.linalg.norm(roi_lab[:oy, :] - top_ref_lab[None, None, :], axis=2)
+            valid_bg[:oy, :] = d_top <= 20.0
+        if oy + bh < roi_h:
+            d_bot = np.linalg.norm(roi_lab[oy + bh :, :] - bot_ref_lab[None, None, :], axis=2)
+            valid_bg[oy + bh :, :] = d_bot <= 20.0
+        if ox > 0:
+            d_l = np.linalg.norm(roi_lab[oy : oy + bh, :ox] - np.median(all_bg_lab, axis=0)[None, None, :], axis=2)
+            valid_bg[oy : oy + bh, :ox] = d_l <= 20.0
+        if ox + bw < roi_w:
+            d_r = np.linalg.norm(roi_lab[oy : oy + bh, ox + bw :] - np.median(all_bg_lab, axis=0)[None, None, :], axis=2)
+            valid_bg[oy : oy + bh, ox + bw :] = d_r <= 20.0
+
+    # Measure column-wise linear-fit residual RMSE of clean background pixels
+    col_rmses: List[float] = []
+    col_indices = np.linspace(ox, ox + bw - 1, num=min(32, bw), dtype=int)
+    for c in col_indices:
+        bg_rows = np.nonzero(valid_bg[:, c])[0]
+        if len(bg_rows) < 6:
+            continue
+        ys_f = bg_rows.astype(np.float32)
+        vals = roi_rgb[bg_rows, c, :]  # (N, 3)
+        y_mean = float(ys_f.mean())
+        y_var = float(np.mean((ys_f - y_mean) ** 2))
+        if y_var < 1e-4:
+            pred = np.broadcast_to(vals.mean(axis=0, keepdims=True), vals.shape)
+        else:
+            slope = np.mean((ys_f - y_mean)[:, None] * (vals - vals.mean(axis=0, keepdims=True)), axis=0) / y_var
+            intercept = vals.mean(axis=0) - slope * y_mean
+            pred = ys_f[:, None] * slope[None, :] + intercept[None, :]
+        rmse = float(np.sqrt(np.mean((vals - pred) ** 2)))
+        col_rmses.append(rmse)
+
+    med_col_rmse = float(np.median(col_rmses)) if col_rmses else 99.0
+
+    if med_col_rmse <= 14.0 and col_rmses:
+        # Smooth column-wise vertical linear interpolation (ideal for solid paper & gradient banners!)
+        filled = roi_rgb.copy()
+        masked_cols = np.nonzero((stroke_roi > 0).any(axis=0))[0]
+        fallback_rgb = np.array(det_bg_rgb, dtype=np.float32)
+
+        def _sample_strip(col_idx: int, rows_arr: np.ndarray) -> Tuple[np.ndarray, float]:
+            """Sample median RGB from a 3-column horizontal neighborhood around `col_idx` at `rows_arr`."""
+            c0 = max(0, col_idx - 1)
+            c1 = min(roi_w, col_idx + 2)
+            sub_v = valid_bg[rows_arr, c0:c1]
+            sub_rgb = roi_rgb[rows_arr, c0:c1, :]
+            pts = sub_rgb[sub_v]
+            if len(pts) >= 2:
+                return np.median(pts, axis=0), float(np.mean(rows_arr))
+            return np.median(roi_rgb[rows_arr, col_idx, :], axis=0), float(np.mean(rows_arr))
+
+        for c in masked_cols:
+            col_m = stroke_roi[:, c] > 0
+            bg_rows_all = np.nonzero(valid_bg[:, c])[0]
+
+            # Fit optional per-column linear fallback if a stroke touches top or bottom edge
+            col_slope = np.zeros(3, dtype=np.float32)
+            col_intercept = fallback_rgb.copy()
+            has_col_fit = False
+            if len(bg_rows_all) >= 4:
+                ys_f = bg_rows_all.astype(np.float32)
+                vals = roi_rgb[bg_rows_all, c, :]
+                ym = float(ys_f.mean())
+                yv = float(np.mean((ys_f - ym) ** 2))
+                if yv >= 1.0:
+                    col_slope = np.mean((ys_f - ym)[:, None] * (vals - vals.mean(axis=0, keepdims=True)), axis=0) / yv
+                    col_intercept = vals.mean(axis=0) - col_slope * ym
+                    has_col_fit = True
+                else:
+                    col_intercept = np.median(vals, axis=0)
+                    has_col_fit = True
+
+            # Find contiguous masked vertical runs in this column
+            r = 0
+            while r < roi_h:
+                if not col_m[r]:
+                    r += 1
+                    continue
+                r0 = r
+                while r < roi_h and col_m[r]:
+                    r += 1
+                r1 = r - 1
+
+                above = bg_rows_all[(bg_rows_all < r0) & (bg_rows_all >= r0 - 14)]
+                if len(above) == 0:
+                    above = bg_rows_all[bg_rows_all < r0]
+                below = bg_rows_all[(bg_rows_all > r1) & (bg_rows_all <= r1 + 14)]
+                if len(below) == 0:
+                    below = bg_rows_all[bg_rows_all > r1]
+
+                if len(above) > 0 and len(below) > 0:
+                    top_rows = above[-min(5, len(above)) :]
+                    bot_rows = below[: min(5, len(below))]
+                    top_rgb, top_y = _sample_strip(c, top_rows)
+                    bot_rgb, bot_y = _sample_strip(c, bot_rows)
+                    span = max(1.0, bot_y - top_y)
+                    rr = np.arange(r0, r1 + 1, dtype=np.float32)
+                    t = np.clip((rr - top_y) / span, 0.0, 1.0)[:, None]
+                    filled[r0 : r1 + 1, c, :] = (1.0 - t) * top_rgb[None, :] + t * bot_rgb[None, :]
+                elif has_col_fit:
+                    rr = np.arange(r0, r1 + 1, dtype=np.float32)[:, None]
+                    filled[r0 : r1 + 1, c, :] = np.clip(rr * col_slope[None, :] + col_intercept[None, :], 0.0, 255.0)
+                elif len(above) > 0:
+                    top_rgb, _ = _sample_strip(c, above[-min(5, len(above)) :])
+                    filled[r0 : r1 + 1, c, :] = top_rgb[None, :]
+                elif len(below) > 0:
+                    bot_rgb, _ = _sample_strip(c, below[: min(5, len(below))])
+                    filled[r0 : r1 + 1, c, :] = bot_rgb[None, :]
+                else:
+                    # Fallback to nearest neighbor column with valid bg
+                    filled[r0 : r1 + 1, c, :] = fallback_rgb[None, :]
+
+        # Mild smoothing over the interpolated stroke pixels + 1px feathered composite
+        smoothed = cv2.GaussianBlur(filled, (3, 3), sigmaX=0.9, sigmaY=0.6)
+        soft_mask = cv2.GaussianBlur(stroke_roi.astype(np.float32) / 255.0, (3, 3), sigmaX=0.75)
+        # Keep strict 1.0 inside core stroke so zero ghost ink remains
+        alpha = np.maximum(soft_mask, (stroke_roi > 0).astype(np.float32) * 0.96)[:, :, None]
+        # Inside core stroke use gently smoothed fill; at 1px border feather smoothly into original bg
+        comp_roi = roi_rgb * (1.0 - alpha) + smoothed * alpha
+        comp_u8 = np.clip(np.round(comp_roi), 0, 255).astype(np.uint8)
+
+        out = rgb.copy()
+        out.paste(Image.fromarray(comp_u8, mode="RGB"), (px1, py1))
+        return out
+
+    # Textured / complex photographic background fallback: OpenCV Telea on filtered stroke mask
+    full_mask_arr = np.zeros((h, w), dtype=np.uint8)
+    full_mask_arr[y1:y2, x1:x2] = dil_box_mask
+    full_mask = Image.fromarray(full_mask_arr, mode="L")
+    cleaned = local_inpaint(rgb, full_mask, method="telea", radius=5)
+    return blend_inpainted_region(rgb, cleaned, full_mask, feather_px=1)
+
+
+def detect_global_document_angle(
+    img: Image.Image,
+    max_deg: float = 20.0,
+    min_deg: float = 1.5,
+) -> float:
+    """Detect global clockwise tilt/skew angle `theta` (degrees) of a card/document/photo.
+    - Works robustly on dark text on light paper, white text on colored/gradient banners,
+      and tilted card borders simultaneously.
+    - Returns `0.0` when straight or `|theta| < min_deg` (default 1.5°).
+    - Positive angle = tilted clockwise (downward left -> right); rotate CCW by `+theta` to deskew!
+    """
+    rgb = np.asarray(img.convert("RGB"))
+    h, w = rgb.shape[:2]
+    if min(h, w) < 64:
+        return 0.0
+
+    max_side = 720
+    scale = min(max_side / max(1, w), max_side / max(1, h), 1.0)
+    if scale < 1.0:
+        sw = max(64, int(round(w * scale)))
+        sh = max(64, int(round(h * scale)))
+        small = cv2.resize(rgb, (sw, sh), interpolation=cv2.INTER_AREA)
+    else:
+        small = rgb
+
+    gray = cv2.cvtColor(small, cv2.COLOR_RGB2GRAY)
+    # Extract BOTH dark text on light paper (black-hat) and white text on colored banners (top-hat)
+    k_sz = max(9, min(17, (min(gray.shape[:2]) // 32) | 1))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_sz, k_sz))
+    bh = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, kernel)
+    th = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, kernel)
+    strokes = np.maximum(bh, th)
+
+    p92 = float(np.percentile(strokes, 92))
+    thr = max(16.0, min(72.0, p92 * 0.42))
+    stroke_mask = (strokes >= thr).astype(np.uint8) * 255
+
+    # Combine with clean Canny edges to also capture card/banner borders
+    blur = cv2.GaussianBlur(gray, (3, 3), 0)
+    edges = cv2.Canny(blur, 45, 130)
+    feat = cv2.bitwise_or(stroke_mask, edges)
+
+    if int(np.count_nonzero(feat)) < 120:
+        return 0.0
+
+    def _proj_energies(deg_cw: float) -> Tuple[float, float]:
+        rot = _rotate_mask_ccw(feat, deg_cw) if abs(deg_cw) > 0.02 else feat
+        proj = (rot > 0).sum(axis=1).astype(np.float32)
+        e_sq = float(np.sum(proj * proj))
+        d = np.diff(proj)
+        e_grad = float(np.sum(d * d))
+        return e_sq, e_grad
+
+    e0_sq, e0_grad = _proj_energies(0.0)
+    if e0_sq <= 1.0 or e0_grad <= 1.0:
+        return 0.0
+
+    def _score(deg_cw: float) -> float:
+        e_sq, e_grad = _proj_energies(deg_cw)
+        return 0.45 * (e_sq / e0_sq) + 0.55 * (e_grad / e0_grad)
+
+    best_ang = 0.0
+    best_sc = 1.0
+
+    # Coarse sweep (-max_deg .. +max_deg step 1.0°)
+    ang = -float(max_deg)
+    while ang <= max_deg + 1e-6:
+        if abs(ang) > 0.05:
+            sc = _score(ang)
+            if sc > best_sc:
+                best_sc = sc
+                best_ang = ang
+        ang += 1.0
+
+    # Medium sweep (+/- 1.0° step 0.25°)
+    if abs(best_ang) >= 0.5:
+        for delta in (-0.75, -0.5, -0.25, 0.25, 0.5, 0.75):
+            cand = best_ang + delta
+            sc = _score(cand)
+            if sc > best_sc:
+                best_sc = sc
+                best_ang = cand
+
+        # Fine sweep (+/- 0.2° step 0.1°)
+        for delta in (-0.2, -0.1, 0.1, 0.2):
+            cand = best_ang + delta
+            sc = _score(cand)
+            if sc > best_sc:
+                best_sc = sc
+                best_ang = cand
+
+    if abs(best_ang) < float(min_deg) or best_sc < 1.12:
+        return 0.0
+    return round(float(best_ang), 1)
+
+
+def deskew_image_with_matrix(
+    img: Image.Image,
+    angle_cw_deg: float,
+) -> Tuple[Image.Image, np.ndarray, np.ndarray]:
+    """Rotate `img` counter-clockwise by `+angle_cw_deg` to level a clockwise-tilted document to 0°.
+    Returns `(deskewed_pil, m_fwd, m_inv)` where `m_fwd` maps orig -> deskewed and `m_inv` maps deskewed -> orig.
+    """
+    arr = np.asarray(img.convert("RGB"))
+    h, w = arr.shape[:2]
+    cx, cy = w / 2.0, h / 2.0
+
+    m_fwd = cv2.getRotationMatrix2D((cx, cy), float(angle_cw_deg), 1.0).astype(np.float64)
+    cos_v = abs(m_fwd[0, 0])
+    sin_v = abs(m_fwd[0, 1])
+    nw = max(w, int(math.ceil(h * sin_v + w * cos_v)))
+    nh = max(h, int(math.ceil(h * cos_v + w * sin_v)))
+    m_fwd[0, 2] += nw / 2.0 - cx
+    m_fwd[1, 2] += nh / 2.0 - cy
+
+    warped = cv2.warpAffine(
+        arr,
+        m_fwd,
+        (nw, nh),
+        flags=cv2.INTER_CUBIC,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
+    m_inv = cv2.invertAffineTransform(m_fwd).astype(np.float64)
+    return Image.fromarray(warped, mode="RGB"), m_fwd, m_inv
+
+
+def map_box_affine(
+    box: Tuple[int, int, int, int],
+    mat: np.ndarray,
+    bounds_wh: Tuple[int, int],
+) -> Tuple[int, int, int, int]:
+    """Project an axis-aligned box `(x1, y1, x2, y2)` through a 2x3 affine matrix `mat`."""
+    x1, y1, x2, y2 = box
+    corners = np.array(
+        [[x1, y1, 1.0], [x2, y1, 1.0], [x2, y2, 1.0], [x1, y2, 1.0]],
+        dtype=np.float64,
+    )
+    pts = corners @ mat.T
+    bw, bh = int(bounds_wh[0]), int(bounds_wh[1])
+    nx1 = max(0, min(bw - 2, int(math.floor(float(pts[:, 0].min())))))
+    ny1 = max(0, min(bh - 2, int(math.floor(float(pts[:, 1].min())))))
+    nx2 = max(nx1 + 2, min(bw, int(math.ceil(float(pts[:, 0].max())))))
+    ny2 = max(ny1 + 2, min(bh, int(math.ceil(float(pts[:, 1].max())))))
+    return (nx1, ny1, nx2, ny2)
+
+
+def reverse_composite_deskewed_edits(
+    orig_img: Image.Image,
+    deskewed_before: Image.Image,
+    deskewed_after: Image.Image,
+    m_inv: np.ndarray,
+    edit_boxes_deskewed: Optional[Sequence[Tuple[int, int, int, int]]] = None,
+    feather_px: int = 1,
+) -> Image.Image:
+    """Rotate ONLY the edited regions from `deskewed_after` back to `orig_img` via `m_inv`
+    and composite strictly inside the changed-pixel ROI mask, keeping 100% original pixel sharpness
+    everywhere outside the edited regions!
+    """
+    orig_arr = np.asarray(orig_img.convert("RGB"))
+    oh, ow = orig_arr.shape[:2]
+
+    bef_arr = np.asarray(deskewed_before.convert("RGB"))
+    aft_arr = np.asarray(deskewed_after.convert("RGB"))
+    if bef_arr.shape != aft_arr.shape:
+        aft_arr = np.asarray(deskewed_after.convert("RGB").resize(deskewed_before.size, Image.Resampling.LANCZOS))
+
+    diff = np.max(np.abs(aft_arr.astype(np.int16) - bef_arr.astype(np.int16)), axis=2)
+    changed_u8 = (diff > 2).astype(np.uint8) * 255
+    if int(np.count_nonzero(changed_u8)) == 0:
+        return orig_img.convert("RGB").copy()
+
+    # Slight 2px dilation covers anti-aliased transition at edit edges without touching neighbors
+    k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    mask_deskew = cv2.dilate(changed_u8, k5, iterations=1)
+
+    warped_after = cv2.warpAffine(
+        aft_arr,
+        m_inv,
+        (ow, oh),
+        flags=cv2.INTER_CUBIC,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
+    warped_mask = cv2.warpAffine(
+        mask_deskew,
+        m_inv,
+        (ow, oh),
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=0,
+    )
+
+    if feather_px > 0:
+        warped_mask_f = cv2.GaussianBlur(warped_mask.astype(np.float32) / 255.0, (0, 0), sigmaX=max(0.5, feather_px * 0.65))
+        # Preserve strict 0 outside dilated neighborhood so untouched pixels stay 100% bit-exact!
+        support = cv2.dilate((warped_mask > 4).astype(np.uint8), np.ones((3, 3), np.uint8), iterations=1) > 0
+        alpha = np.where(support, np.clip(warped_mask_f, 0.0, 1.0), 0.0)
+    else:
+        alpha = np.clip(warped_mask.astype(np.float32) / 255.0, 0.0, 1.0)
+
+    active = alpha > 1e-4
+    out = orig_arr.copy()
+    a3 = alpha[active, None]
+    blended = orig_arr[active].astype(np.float32) * (1.0 - a3) + warped_after[active].astype(np.float32) * a3
+    out[active] = np.clip(np.round(blended), 0, 255).astype(np.uint8)
+    return Image.fromarray(out, mode="RGB")
 
 
 def _rotate_mask_ccw(mask_u8: np.ndarray, angle_ccw: float) -> np.ndarray:
@@ -804,10 +1356,13 @@ def analyze_box_typography_cv(
     font_name: str = "Times New Roman (Serif)",
     bold: bool = False,
     italic: bool = False,
+    force_upright: bool = False,
 ) -> Dict[str, Any]:
     """Measure TRUE typography metrics directly from image pixels inside `box`:
     - Interior 2-cluster CIELAB K-means bg/ink separation (handles white-on-gold banners & colored ink!)
-    - Automatic deskew angle detection (`rotation_deg`) so tilted cards/photos measure exact letter height!
+    - Cut-edge connected-component filtering (protects against clipped labels like 'Ngày sinh:', 'HỌC LỰC:')
+    - Core-region 45%–82% Delta-E + majority-cluster ink color measurement (immune to black label noise!)
+    - Automatic deskew angle detection (`rotation_deg`) unless `force_upright=True` (already deskewed to 0°)
     - Anti-barcode / anti-neighbor band selection + strict height+width dual font-size calibration!
     """
     rgb_img = img.convert("RGB")
@@ -821,6 +1376,7 @@ def analyze_box_typography_cv(
     border_bg = estimate_border_color(rgb_img, (x1, y1, x2, y2))
     patch = np.asarray(rgb_img.crop((x1, y1, x2, y2)))
     ink_mask, delta_e, det_bg_rgb = _segment_ink_in_patch(patch, border_bg)
+    ink_mask = _filter_edge_cut_components(ink_mask, patch_rgb=patch)
     bg_hex = rgb_to_hex(det_bg_rgb)
 
     bg_pixels_mask = ink_mask == 0
@@ -850,7 +1406,7 @@ def analyze_box_typography_cv(
 
     # --- 1. Detect Tilt / Skew Angle FIRST so tilted cards measure true letter height! ---
     known_lines = [ln.strip() for ln in (known_text or "").splitlines() if ln.strip()]
-    det_angle = estimate_text_angle_cv(ink_mask) if len(known_lines) <= 1 else 0.0
+    det_angle = 0.0 if force_upright else (estimate_text_angle_cv(ink_mask) if len(known_lines) <= 1 else 0.0)
 
     # --- 2. Deskew mask for accurate band/height/width measurement ---
     if abs(det_angle) >= 1.2:
@@ -874,16 +1430,67 @@ def analyze_box_typography_cv(
                 ink_mask = filtered_mask
                 ys, xs = np.nonzero(ink_mask)
 
-    # --- 3. Pure Ink Core Color (top 25% strongest Delta-E ink pixels, rejecting anti-aliasing edges) ---
-    ink_de = delta_e[ys, xs]
-    ink_rgb_all = patch[ys, xs]
-    core_thresh = float(np.percentile(ink_de, 75))
-    core_pixels = ink_rgb_all[ink_de >= core_thresh]
-    if len(core_pixels) < 4:
-        core_pixels = ink_rgb_all
+    # --- 3. Anti-Black-Noise Core Ink Color (central horizontal core + dominant cluster + 45%–82% Delta-E) ---
+    ix_min_c, ix_max_c = int(xs.min()), int(xs.max())
+    span_w_c = ix_max_c - ix_min_c + 1
+    if span_w_c >= 26:
+        margin_lr = int(round(span_w_c * 0.135))
+        core_sel = (xs >= ix_min_c + margin_lr) & (xs <= ix_max_c - margin_lr)
+        if int(np.count_nonzero(core_sel)) >= 16:
+            c_ys, c_xs = ys[core_sel], xs[core_sel]
+        else:
+            c_ys, c_xs = ys, xs
+    else:
+        c_ys, c_xs = ys, xs
+
+    ink_de_core = delta_e[c_ys, c_xs]
+    ink_rgb_core = patch[c_ys, c_xs]
+    p40 = float(np.percentile(ink_de_core, 40))
+    solid_sel = ink_de_core >= p40
+    solid_rgb = ink_rgb_core[solid_sel] if int(np.count_nonzero(solid_sel)) >= 8 else ink_rgb_core
+    solid_de = ink_de_core[solid_sel] if int(np.count_nonzero(solid_sel)) >= 8 else ink_de_core
+    solid_xs = c_xs[solid_sel] if int(np.count_nonzero(solid_sel)) >= 8 else c_xs
+
+    # If 2 distinct ink colors still coexist (e.g. residual black label vs blue/green/red value), keep dominant cluster!
+    if len(solid_rgb) >= 24:
+        solid_lab = cv2.cvtColor(solid_rgb.reshape(-1, 1, 3), cv2.COLOR_RGB2LAB).reshape(-1, 3).astype(np.float32)
+        if len(solid_lab) > 2000:
+            step_c = max(1, len(solid_lab) // 2000)
+            km_in = solid_lab[::step_c]
+        else:
+            km_in = solid_lab
+        try:
+            criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 12, 0.5)
+            _, _, km_centers = cv2.kmeans(km_in, 2, None, criteria, 3, cv2.KMEANS_PP_CENTERS)
+            if float(np.linalg.norm(km_centers[0] - km_centers[1])) >= 22.0:
+                d0 = np.linalg.norm(solid_lab - km_centers[0][None, :], axis=1)
+                d1 = np.linalg.norm(solid_lab - km_centers[1][None, :], axis=1)
+                is_c1 = d1 < d0
+                cnt1 = int(np.count_nonzero(is_c1))
+                cnt0 = len(is_c1) - cnt1
+                if abs(cnt1 - cnt0) > max(4, int(0.08 * len(is_c1))):
+                    dom_mask = is_c1 if cnt1 > cnt0 else (~is_c1)
+                else:
+                    # Near tie -> prefer cluster closer to horizontal center of box
+                    mid_x = (ix_min_c + ix_max_c) * 0.5
+                    dist1 = float(np.mean(np.abs(solid_xs[is_c1] - mid_x))) if cnt1 else 1e9
+                    dist0 = float(np.mean(np.abs(solid_xs[~is_c1] - mid_x))) if cnt0 else 1e9
+                    dom_mask = is_c1 if dist1 <= dist0 else (~is_c1)
+                if int(np.count_nonzero(dom_mask)) >= 6:
+                    solid_rgb = solid_rgb[dom_mask]
+                    solid_de = solid_de[dom_mask]
+        except Exception:
+            pass
+
+    # Take median of 45%–82% Delta-E band (rejects AA fringe AND dark/black extreme outliers!)
+    p45 = float(np.percentile(solid_de, 45))
+    p82 = float(np.percentile(solid_de, 82))
+    band_sel = (solid_de >= p45) & (solid_de <= p82)
+    core_pixels = solid_rgb[band_sel] if int(np.count_nonzero(band_sel)) >= 4 else solid_rgb
     med_ink = np.median(core_pixels, axis=0)
     text_rgb = (int(round(med_ink[0])), int(round(med_ink[1])), int(round(med_ink[2])))
     text_hex = rgb_to_hex(text_rgb)
+    core_thresh = p82
 
     # --- 4. Tight Ink Bounding Box in full image coords ---
     ix1_rel, ix2_rel = int(xs.min()), int(xs.max()) + 1
@@ -1241,6 +1848,29 @@ def _apply_scan_realism_to_layer(
     return out
 
 
+def _clean_box_background(
+    base: Image.Image,
+    box: Tuple[int, int, int, int],
+    bg_mode: str = "stroke_inpaint",
+    bg_color_hex: Optional[str] = None,
+) -> Image.Image:
+    """Erase old text inside `box` using the requested background mode (v3.0 gradient-smart stroke clean)."""
+    x1, y1, x2, y2 = box
+    if bg_mode == "stroke_inpaint":
+        return clean_text_background_smart(base, box, dilate_px=3)
+    if bg_mode == "inpaint":
+        mask = create_rect_mask(base.width, base.height, box, expand_px=1)
+        cleaned = local_inpaint(base, mask, method="telea", radius=5)
+        return blend_inpainted_region(base, cleaned, mask, feather_px=2)
+    if bg_mode == "fill":
+        out = base.convert("RGB").copy()
+        fill_rgb = hex_to_rgb(bg_color_hex) if bg_color_hex else estimate_border_color(out, box)
+        draw_bg = ImageDraw.Draw(out)
+        draw_bg.rectangle([x1, y1, x2, y2], fill=fill_rgb)
+        return out
+    return base
+
+
 def render_text_on_image(
     img: Image.Image,
     box: Tuple[int, int, int, int],
@@ -1272,8 +1902,8 @@ def render_text_on_image(
     realism_grain: float = 0.0,
 ) -> Image.Image:
     """Clean old text region and draw formatted replacement text with 2x anti-aliased supersampling,
-    exact baseline/bearing compensation, stroke-aware background preservation, safe negative-offset
-    compositing, and optional scan realism matching.
+    exact baseline/bearing compensation, gradient-smart stroke background preservation, safe
+    negative-offset compositing, and optional scan realism matching.
     """
     base = img.convert("RGB").copy()
     x1, y1, x2, y2 = box
@@ -1281,19 +1911,7 @@ def render_text_on_image(
     bh = max(1, y2 - y1)
 
     # 1. Clean background behind old text
-    if bg_mode == "stroke_inpaint":
-        mask = create_text_stroke_mask(base, box, dilate_px=3)
-        cleaned = local_inpaint(base, mask, method="telea", radius=5)
-        base = blend_inpainted_region(base, cleaned, mask, feather_px=1)
-    elif bg_mode == "inpaint":
-        mask = create_rect_mask(base.width, base.height, box, expand_px=1)
-        cleaned = local_inpaint(base, mask, method="telea", radius=5)
-        base = blend_inpainted_region(base, cleaned, mask, feather_px=2)
-    elif bg_mode == "fill":
-        fill_rgb = hex_to_rgb(bg_color_hex) if bg_color_hex else estimate_border_color(base, box)
-        draw_bg = ImageDraw.Draw(base)
-        draw_bg.rectangle([x1, y1, x2, y2], fill=fill_rgb)
-    # elif bg_mode == "none": leave base untouched
+    base = _clean_box_background(base, box, bg_mode=bg_mode, bg_color_hex=bg_color_hex)
 
     text = unicodedata.normalize("NFC", text or "")
     if not text:
@@ -1505,20 +2123,46 @@ def batch_render_text_items(
     img: Image.Image,
     items: List[Dict[str, Any]],
 ) -> Image.Image:
-    """Apply a list of text replacement specifications onto `img` in a single pass."""
+    """Apply a list of text replacement specifications onto `img` using 2-Pass Rendering (v3.0):
+    - Pass 1: Erase old text strokes across ALL enabled boxes first so every line gets a clean surface.
+    - Pass 2: Draw ALL replacement texts onto the cleaned surface (`bg_mode='none'`), strictly
+      preventing any later box from erasing descenders/ascenders of an earlier rendered line!
+    """
+    active_items = [it for it in items if it.get("enabled", True)]
+    if not active_items:
+        return img.convert("RGB").copy()
+
     out = img.convert("RGB").copy()
-    for it in items:
-        if not it.get("enabled", True):
+
+    # Pass 1: Erase / clean all enabled boxes before drawing ANY new text
+    bg_refs: List[Optional[str]] = []
+    for it in active_items:
+        box = it["box"]
+        bg_hex = it.get("bg_color_hex")
+        if not bg_hex:
+            bg_hex = rgb_to_hex(estimate_border_color(out, box))
+        bg_refs.append(bg_hex)
+        out = _clean_box_background(
+            base=out,
+            box=box,
+            bg_mode=it.get("bg_mode", "stroke_inpaint"),
+            bg_color_hex=bg_hex,
+        )
+
+    # Pass 2: Draw all new text layers cleanly onto the already-erased background
+    for it, bg_hex in zip(active_items, bg_refs):
+        txt = unicodedata.normalize("NFC", str(it.get("text", "") or ""))
+        if not txt:
             continue
         out = render_text_on_image(
             img=out,
             box=it["box"],
-            text=it.get("text", ""),
+            text=txt,
             font_name=it["font_name"],
             font_size_px=int(it.get("font_size_px", 24)),
             text_color_hex=it.get("text_color_hex", "#111111"),
-            bg_mode=it.get("bg_mode", "stroke_inpaint"),
-            bg_color_hex=it.get("bg_color_hex"),
+            bg_mode="none",
+            bg_color_hex=bg_hex,
             bold=bool(it.get("bold", False)),
             italic=bool(it.get("italic", False)),
             align=it.get("align", "left"),
@@ -1539,6 +2183,29 @@ def batch_render_text_items(
             realism_grain=float(it.get("realism_grain", 0.0)),
         )
     return out
+
+
+def render_text_items_with_deskew(
+    orig_img: Image.Image,
+    items: List[Dict[str, Any]],
+    deskew_img: Optional[Image.Image] = None,
+    m_inv: Optional[np.ndarray] = None,
+) -> Image.Image:
+    """Render `items` either directly on `orig_img` (0° case) or at 0° on `deskew_img`
+    followed by Reverse ROI Composite back onto `orig_img` (preserving 100% original sharpness).
+    """
+    if deskew_img is None or m_inv is None:
+        return batch_render_text_items(orig_img, items)
+    deskew_after = batch_render_text_items(deskew_img, items)
+    edit_boxes = [it["box"] for it in items if it.get("enabled", True)]
+    return reverse_composite_deskewed_edits(
+        orig_img=orig_img,
+        deskewed_before=deskew_img,
+        deskewed_after=deskew_after,
+        m_inv=m_inv,
+        edit_boxes_deskewed=edit_boxes,
+        feather_px=1,
+    )
 
 
 def render_shapes_on_image(

@@ -1,4 +1,4 @@
-"""AI MAGIC EDITOR — Pro Studio v2.0 (PDFSimpli-style AI Command + Exact PDF/CV Typography)."""
+"""AI MAGIC EDITOR — Pro Studio v3.0 (Auto-Deskew + Gradient Smart Clean + 2-Pass + AI Command)."""
 
 from __future__ import annotations
 
@@ -77,6 +77,7 @@ from core.image_ops import (
     make_split_comparison_image,
     remove_background_smart,
     render_shapes_on_image,
+    render_text_items_with_deskew,
     rgb_to_hex,
     sample_color_at_point,
     scan_text_regions_cv,
@@ -88,7 +89,7 @@ from core.paste_widget import render_clipboard_image_paste
 # Page Config & Wide Pro Studio Styling
 # ---------------------------------------------------------------------------
 st.set_page_config(
-    page_title="AI MAGIC EDITOR — Pro Studio v2",
+    page_title="AI MAGIC EDITOR — Pro Studio v3.0",
     page_icon="✨",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -200,6 +201,7 @@ def _init_state() -> None:
         "pdf_lines_cache": {},     # (page_idx, dpi) -> List[Dict]
         "canvas_version": 0,
         "active_mode": "🤖 Ra lệnh AI (PDFSimpli)",
+        "pending_active_mode": None,
         # Discovered Gemini models
         "discovered_vision_models": [],
         "discovered_image_models": [],
@@ -213,6 +215,7 @@ def _init_state() -> None:
         "cmd_input_text": "",
         "cmd_plan_summary": "",
         "cmd_plan_ops": [],
+        "cmd_deskew_info": None,
         "cmd_plan_rev": 0,
         "cmd_needs_visual": False,
         "cmd_visual_prompt": "",
@@ -241,6 +244,8 @@ def _init_state() -> None:
         # Mode 1: Multi-box Batch Text Edit
         "batch_boxes": {},
         "batch_raw_rects": [],
+        "batch_initial_drawing": None,
+        "batch_canvas_mode": "rect",
         "manual_box_seq": 0,
         "default_txt_font": default_font,
         # Mode 2: Inpaint
@@ -323,7 +328,9 @@ def commit_edit(new_img: Image.Image, keep_boxes: bool = False) -> None:
         st.session_state.canvas_version += 1
         st.session_state.batch_boxes = {}
         st.session_state.batch_raw_rects = []
+        st.session_state.batch_initial_drawing = None
         st.session_state.cmd_plan_ops = []
+        st.session_state.cmd_deskew_info = None
         st.session_state.cmd_plan_summary = ""
         st.session_state.cmd_placements = []
         st.session_state.cmd_place_summary = ""
@@ -341,7 +348,9 @@ def undo_edit() -> None:
         st.session_state.inpaint_preview = None
         st.session_state.cmd_visual_preview = None
         st.session_state.batch_boxes = {}
+        st.session_state.batch_initial_drawing = None
         st.session_state.cmd_plan_ops = []
+        st.session_state.cmd_deskew_info = None
 
 
 def redo_edit() -> None:
@@ -355,7 +364,9 @@ def redo_edit() -> None:
         st.session_state.inpaint_preview = None
         st.session_state.cmd_visual_preview = None
         st.session_state.batch_boxes = {}
+        st.session_state.batch_initial_drawing = None
         st.session_state.cmd_plan_ops = []
+        st.session_state.cmd_deskew_info = None
 
 
 def reset_page() -> None:
@@ -369,7 +380,9 @@ def reset_page() -> None:
         st.session_state.inpaint_preview = None
         st.session_state.cmd_visual_preview = None
         st.session_state.batch_boxes = {}
+        st.session_state.batch_initial_drawing = None
         st.session_state.cmd_plan_ops = []
+        st.session_state.cmd_deskew_info = None
 
 
 def set_focus_box(box: Optional[Tuple[int, int, int, int]]) -> None:
@@ -378,6 +391,7 @@ def set_focus_box(box: Optional[Tuple[int, int, int, int]]) -> None:
     st.session_state.canvas_version += 1
     st.session_state.batch_boxes = {}
     st.session_state.batch_raw_rects = []
+    st.session_state.batch_initial_drawing = None
 
 
 def _make_checkerboard_preview(rgba_img: Image.Image, max_side: int = 320) -> Image.Image:
@@ -561,10 +575,12 @@ def _load_uploaded_document(raw_bytes: bytes, filename: str, dpi: int) -> None:
     st.session_state.canvas_version += 1
     st.session_state.inpaint_preview = None
     st.session_state.cmd_plan_ops = []
+    st.session_state.cmd_deskew_info = None
     st.session_state.cmd_plan_summary = ""
     st.session_state.cmd_visual_preview = None
     st.session_state.batch_boxes = {}
     st.session_state.batch_raw_rects = []
+    st.session_state.batch_initial_drawing = None
     st.session_state.focus_box = None
     st.session_state.picking_focus = False
     st.session_state.show_compare = False
@@ -636,7 +652,7 @@ on_cloud = is_cloud_environment()
 with st.sidebar:
     st.markdown("## ✨ AI MAGIC EDITOR")
     env_label = "☁️ Cloud (Streamlit)" if on_cloud else "💻 Local (Windows)"
-    st.caption(f"Pro Studio v2.1 • {env_label}")
+    st.caption(f"Pro Studio v3.0 • {env_label}")
 
     active_gemini_keys = normalize_key_list(cfg.get("gemini_api_keys") or cfg.get("gemini_api_key"))
     with st.expander("🔑 Token AI / API Key", expanded=not bool(active_gemini_keys or cfg.get("replicate_api_key"))):
@@ -970,9 +986,11 @@ with st.sidebar:
             st.session_state.canvas_version += 1
             st.session_state.inpaint_preview = None
             st.session_state.cmd_plan_ops = []
+            st.session_state.cmd_deskew_info = None
             st.session_state.cmd_visual_preview = None
             st.session_state.batch_boxes = {}
             st.session_state.batch_raw_rects = []
+            st.session_state.batch_initial_drawing = None
             st.session_state.focus_box = None
             _ensure_page_loaded(st.session_state.current_page)
             st.rerun()
@@ -1103,8 +1121,8 @@ st.markdown(
     f"""
     <div class="hero-banner">
         <div>
-            <p class="hero-title">✨ AI MAGIC EDITOR — PRO STUDIO v2.1</p>
-            <p class="hero-sub">Ra lệnh AI + Dán ảnh ghép đề xuất • Quét vùng chọn sửa • Đa-Model &amp; AI Dự phòng Free • Chuẩn Font/Màu/Baseline</p>
+            <p class="hero-title">✨ AI MAGIC EDITOR — PRO STUDIO v3.0</p>
+            <p class="hero-sub">Global Auto-Deskew + Ghép ngược ROI • Xóa nền Gradient mịn • Render 2-Pass • Tối ưu AI Định vị &amp; Chỉnh khung Canvas</p>
         </div>
         <div>{badges_html}</div>
     </div>
@@ -1150,6 +1168,10 @@ MODES = [
     "🖼️ Ghép & Tách nền",
     "🎨 Hút màu & Vẽ hình",
 ]
+if st.session_state.get("pending_active_mode") in MODES:
+    st.session_state.active_mode = st.session_state.pending_active_mode
+    st.session_state.active_mode_radio = st.session_state.pending_active_mode
+    st.session_state.pending_active_mode = None
 cur_mode = st.session_state.active_mode if st.session_state.active_mode in MODES else MODES[0]
 ms_col1, ms_col2 = st.columns([2.25, 1.0], gap="small")
 with ms_col1:
@@ -1159,13 +1181,14 @@ with ms_col1:
         index=MODES.index(cur_mode),
         horizontal=True,
         label_visibility="collapsed",
+        key="active_mode_radio",
     )
 st.session_state.active_mode = selected_mode
 
 # On-screen 1-click AI Provider switcher (Auto failover OR direct pick!)
 with ms_col2:
     provider_opts = [
-        ("auto", "⚡ AI: Tự động (Gemini → GitHub → OpenRouter)"),
+        ("auto", "⚡ AI: Tự động v3.0 (Định vị: GitHub/Qwen → Gemini)"),
         ("gemini", f"💎 Gemini ({'auto-latest' if cfg.get('gemini_vision_model', 'auto') == 'auto' else cfg.get('gemini_vision_model')})" + ("" if gemini_ok else " [chưa có Key]")),
         ("github", f"🐙 GitHub Models ({cfg.get('github_models_model', 'openai/gpt-4o')})" + ("" if github_ok else " [chưa có Key]")),
         ("openrouter", f"🌐 OpenRouter ({str(cfg.get('openrouter_model', 'qwen-vl:free')).split('/')[-1]})" + ("" if openrouter_ok else " [chưa có Key]")),
@@ -1242,6 +1265,7 @@ with tb8:
         st.session_state.canvas_version += 1
         st.session_state.batch_boxes = {}
         st.session_state.batch_raw_rects = []
+        st.session_state.batch_initial_drawing = None
         st.rerun()
 
 # Zoom slider only shown for canvas modes (keeps Command AI mode super clean!)
@@ -1409,6 +1433,107 @@ if selected_mode == "🤖 Ra lệnh AI (PDFSimpli)":
         st.session_state.cmd_place_rot = float(pl.get("rotation_deg", 0.0))
         st.session_state.cmd_place_op = int(pl.get("opacity_pct", 95))
         st.session_state.cmd_place_rev = int(st.session_state.get("cmd_place_rev", 0)) + 1
+
+    def _build_batch_initial_drawing(
+        boxes_orig: List[Tuple[int, int, int, int]],
+        cw: int,
+        ch: int,
+    ) -> Dict[str, Any]:
+        """Build Fabric.js `initial_drawing` JSON so transferred AI boxes appear editable on Canvas."""
+        sx = cw / max(1, view_w)
+        sy = ch / max(1, view_h)
+        ox, oy = viewport_offset
+        objs: List[Dict[str, Any]] = []
+        for bx1, by1, bx2, by2 in boxes_orig:
+            left = max(0.0, (bx1 - ox) * sx)
+            top = max(0.0, (by1 - oy) * sy)
+            width = max(6.0, (bx2 - bx1) * sx)
+            height = max(6.0, (by2 - by1) * sy)
+            objs.append(
+                {
+                    "type": "Rect",
+                    "originX": "left",
+                    "originY": "top",
+                    "left": round(left, 2),
+                    "top": round(top, 2),
+                    "width": round(width, 2),
+                    "height": round(height, 2),
+                    "fill": "rgba(124, 92, 255, 0.16)",
+                    "stroke": "#7C5CFF",
+                    "strokeWidth": 2,
+                    "strokeUniform": True,
+                    "scaleX": 1.0,
+                    "scaleY": 1.0,
+                    "angle": 0.0,
+                }
+            )
+        return {"version": "4.4.0", "objects": objs}
+
+    def _push_plan_ops_to_batch_canvas(ops: List[Dict[str, Any]]) -> None:
+        """Transfer AI-planned operations directly into Mode 1 (Batch Canvas) so user can drag/resize frames."""
+        if not ops:
+            return
+        d_info = st.session_state.get("cmd_deskew_info")
+        used_deskew = bool(d_info and d_info.get("orig_img_id") == id(active_img) and abs(float(d_info.get("angle", 0.0))) >= 1.5)
+        cw_b, ch_b = compute_canvas_size(
+            view_w,
+            view_h,
+            max_width=1060,
+            max_height=760,
+            zoom_pct=int(st.session_state.zoom_pct),
+        )
+        new_batch: Dict[str, Dict[str, Any]] = {}
+        raw_rects: List[Tuple[int, int, int, int]] = []
+        for idx_o, op in enumerate(ops):
+            orig_b = tuple(int(v) for v in (op.get("orig_box") or op["box"]))
+            raw_rects.append(orig_b)
+            rot_val = float(op.get("orig_rotation_deg", op.get("rotation_deg", 0.0))) if used_deskew else float(op.get("rotation_deg", 0.0))
+            bg_mode_k = str(op.get("bg_mode", "stroke_inpaint"))
+            bg_lbl = (
+                BG_MODE_OPTIONS[0]
+                if bg_mode_k == "stroke_inpaint"
+                else (BG_MODE_OPTIONS[1] if bg_mode_k == "inpaint" else (BG_MODE_OPTIONS[2] if bg_mode_k == "fill" else BG_MODE_OPTIONS[3]))
+            )
+            new_batch[f"c_{idx_o}"] = {
+                "box": orig_b,
+                "source": "canvas",
+                "detect_source": str(op.get("source", "ai+cv")),
+                "pdf_font_raw": "",
+                "enabled": bool(op.get("enabled", True)),
+                "_rev": 1,
+                "text": str(op.get("text", "")),
+                "font_name": op.get("font_name", st.session_state.default_txt_font),
+                "font_size_px": int(op.get("font_size_px", 20)),
+                "bold": bool(op.get("bold", False)),
+                "italic": bool(op.get("italic", False)),
+                "text_color_hex": _safe_hex(op.get("text_color_hex"), "#111111"),
+                "bg_color_hex": _safe_hex(op.get("bg_color_hex"), "#FFFFFF"),
+                "align": op.get("align", "left"),
+                "opacity_pct": int(op.get("opacity_pct", 100)),
+                "rotation_deg": round(rot_val, 1),
+                "offset_x": int(op.get("offset_x", 0)),
+                "offset_y": int(op.get("offset_y", 0)),
+                "line_spacing": int(op.get("line_spacing", 4)),
+                "letter_spacing": float(op.get("letter_spacing", 0.0)),
+                "auto_fit": bool(op.get("auto_fit", False)),
+                "highlight_bg": bool(op.get("highlight_bg", False)),
+                "highlight_color_hex": _safe_hex(op.get("bg_color_hex"), "#FFFFFF"),
+                "highlight_pad_px": 3,
+                "bg_mode_label": bg_lbl,
+                "ink_box": None if used_deskew else op.get("ink_box"),
+                "baseline_y": None if used_deskew else op.get("baseline_y"),
+                "use_exact_baseline": not used_deskew,
+                "ink_blend": op.get("ink_blend", "normal"),
+                "realism_blur": float(op.get("realism_blur", 0.0)),
+                "realism_grain": float(op.get("realism_grain", 0.0)),
+                "preserve_text_on_resize": True,
+            }
+
+        st.session_state.batch_boxes = new_batch
+        st.session_state.batch_raw_rects = raw_rects
+        st.session_state.batch_initial_drawing = _build_batch_initial_drawing(raw_rects, cw_b, ch_b)
+        st.session_state.canvas_version += 1
+        st.session_state.pending_active_mode = "✍️ Sửa chữ chuẩn xác (Batch)"
 
     def _format_provider_note(meta: Optional[Dict[str, Any]]) -> str:
         if not meta:
@@ -1677,6 +1802,16 @@ if selected_mode == "🤖 Ra lệnh AI (PDFSimpli)":
                                 st.session_state.cmd_plan_ops = t_ops
                                 st.session_state.cmd_plan_summary = tplan.get("summary", "")
                                 st.session_state.cmd_plan_rev += 1
+                                if not has_pdf_text_layer and abs(float(tplan.get("deskew_angle", 0.0))) >= 1.5 and tplan.get("deskew_img") is not None:
+                                    st.session_state.cmd_deskew_info = {
+                                        "angle": float(tplan["deskew_angle"]),
+                                        "deskew_img": tplan["deskew_img"],
+                                        "m_fwd": tplan["deskew_m_fwd"],
+                                        "m_inv": tplan["deskew_m_inv"],
+                                        "orig_img_id": id(active_img),
+                                    }
+                                else:
+                                    st.session_state.cmd_deskew_info = None
                         except Exception:
                             pass
                     st.rerun()
@@ -1723,6 +1858,20 @@ if selected_mode == "🤖 Ra lệnh AI (PDFSimpli)":
                     st.session_state.cmd_is_complex = bool(plan.get("is_complex_graphic", False))
                     st.session_state.cmd_visual_prompt = plan.get("visual_prompt", "")
                     st.session_state.cmd_visual_preview = None
+                    if (
+                        not has_pdf_text_layer
+                        and abs(float(plan.get("deskew_angle", 0.0))) >= 1.5
+                        and plan.get("deskew_img") is not None
+                    ):
+                        st.session_state.cmd_deskew_info = {
+                            "angle": float(plan["deskew_angle"]),
+                            "deskew_img": plan["deskew_img"],
+                            "m_fwd": plan["deskew_m_fwd"],
+                            "m_inv": plan["deskew_m_inv"],
+                            "orig_img_id": id(active_img),
+                        }
+                    else:
+                        st.session_state.cmd_deskew_info = None
 
                     if not resolved_ops and plan.get("needs_visual_ai"):
                         vis_out, v_meta = execute_visual_command_gemini(
@@ -1867,6 +2016,7 @@ if selected_mode == "🤖 Ra lệnh AI (PDFSimpli)":
                         st.warning("Bạn chưa tích chọn ô nào trong cột **Chọn**.")
                     else:
                         st.session_state.cmd_plan_ops = chosen_ops
+                        st.session_state.cmd_deskew_info = None
                         st.session_state.cmd_plan_summary = f"Đã chọn sửa {len(chosen_ops)} vùng từ danh sách quét"
                         st.session_state.cmd_plan_rev += 1
                         st.session_state.cmd_visual_preview = None
@@ -1939,6 +2089,7 @@ if selected_mode == "🤖 Ra lệnh AI (PDFSimpli)":
                         st.warning(f"Không tìm thấy `{find_q}` trên trang PDF này.")
                     else:
                         st.session_state.cmd_plan_ops = ops_fr
+                        st.session_state.cmd_deskew_info = None
                         st.session_state.cmd_plan_rev += 1
                         st.session_state.cmd_plan_summary = f"Tìm thấy {len(ops_fr)} vị trí '{find_q}' → '{repl_q}'"
                         st.session_state.cmd_visual_preview = None
@@ -1949,15 +2100,29 @@ if selected_mode == "🤖 Ra lệnh AI (PDFSimpli)":
         rev_tag = st.session_state.cmd_plan_rev
         fonts_list = available_fonts()
 
+        active_deskew = st.session_state.get("cmd_deskew_info")
+        use_active_deskew = bool(
+            active_deskew
+            and active_deskew.get("orig_img_id") == id(active_img)
+            and active_deskew.get("deskew_img") is not None
+            and active_deskew.get("m_inv") is not None
+            and abs(float(active_deskew.get("angle", 0.0))) >= 1.5
+        )
+
         if plan_ops:
             st.divider()
             st.markdown(f"#### 📋 Kế hoạch sửa chữ ({len(plan_ops)} thao tác)")
+            if use_active_deskew:
+                st.success(
+                    f"📐 **Auto-Deskew v3.0:** Đã tự xoay phẳng **{active_deskew['angle']:+.1f}°** → "
+                    "định vị & vẽ 2-Pass ở **0°** → ghép ngược chỉ vùng ROI (giữ 100% độ nét gốc)."
+                )
             if st.session_state.cmd_plan_summary:
                 st.caption(f"📝 {st.session_state.cmd_plan_summary}")
-            if st.session_state.get("cmd_is_complex") and user_cmd.strip():
+            if st.session_state.get("cmd_is_complex") and user_cmd.strip() and not use_active_deskew:
                 st.info(
-                    "💡 Ảnh này có góc nghiêng hoặc nền đồ họa chuyển sắc — nếu muốn ảnh tiệp tự nhiên tuyệt đối (giữ nguyên ánh sáng, bóng đổ, phối cảnh), "
-                    "hãy thử nút **🎨 AI Tái tạo ảnh tự nhiên** ngay phía trên!"
+                    "💡 Ảnh này có nền đồ họa chuyển sắc — công cụ Khớp chữ v3.0 đã tự xóa nền gradient mịn; "
+                    "nếu cần tái tạo chi tiết phức tạp hơn có thể thử **🎨 AI Tái tạo ảnh tự nhiên**."
                 )
 
             for i, op in enumerate(plan_ops):
@@ -1984,9 +2149,20 @@ if selected_mode == "🤖 Ra lệnh AI (PDFSimpli)":
                     if op.get("reason"):
                         st.caption(f"💬 {op['reason']} • Nguồn khớp: `{op.get('source', 'cv')}`")
 
-        # Build combined preview (text ops + proposed image overlay!)
+        # Build combined preview (text ops with 2-pass + optional Auto-Deskew Reverse ROI Composite + image overlay!)
         if plan_ops or has_active_placement:
-            cmd_preview_img = batch_render_text_items(active_img, plan_ops) if plan_ops else active_img.copy()
+            if plan_ops:
+                if use_active_deskew:
+                    cmd_preview_img = render_text_items_with_deskew(
+                        orig_img=active_img,
+                        items=plan_ops,
+                        deskew_img=active_deskew["deskew_img"],
+                        m_inv=active_deskew["m_inv"],
+                    )
+                else:
+                    cmd_preview_img = batch_render_text_items(active_img, plan_ops)
+            else:
+                cmd_preview_img = active_img.copy()
             if has_active_placement:
                 eff_ov = _get_effective_cmd_overlay()
                 if eff_ov is not None:
@@ -2018,10 +2194,19 @@ if selected_mode == "🤖 Ra lệnh AI (PDFSimpli)":
                 st.rerun()
             if ap2.button("🗑️ Hủy xem trước", width="stretch"):
                 st.session_state.cmd_plan_ops = []
+                st.session_state.cmd_deskew_info = None
                 st.session_state.cmd_plan_summary = ""
                 st.session_state.cmd_placements = []
                 st.session_state.cmd_place_summary = ""
                 st.rerun()
+            if plan_ops:
+                if st.button(
+                    "✏️ Chỉnh lại khung trên Canvas",
+                    width="stretch",
+                    help="Đẩy ngay toàn bộ các ô AI vừa lập kế hoạch sang chế độ Sửa chữ chuẩn xác (Batch) để kéo/chỉnh từng khung trực tiếp.",
+                ):
+                    _push_plan_ops_to_batch_canvas(plan_ops)
+                    st.rerun()
         elif st.session_state.cmd_visual_preview is not None:
             st.divider()
             ap1, ap2 = st.columns(2)
@@ -2047,7 +2232,10 @@ if selected_mode == "🤖 Ra lệnh AI (PDFSimpli)":
                 st.session_state.cmd_split_pct = sp
                 st.image(make_split_comparison_image(active_img, cmd_preview_img, split_pct=sp, max_width=1150), width="stretch")
             elif view_choice == "🎯 Bản đồ vùng sửa":
-                boxes_map = list(st.session_state.cmd_plan_ops)
+                boxes_map = [
+                    {**o, "box": tuple(o.get("orig_box") or o["box"])}
+                    for o in st.session_state.cmd_plan_ops
+                ]
                 if has_active_placement:
                     active_pl = placements[min(int(st.session_state.cmd_placement_idx), len(placements) - 1)]
                     boxes_map.append({"enabled": True, "action": "replace", "text": "IMG", "box": active_pl["box"]})
@@ -2055,7 +2243,11 @@ if selected_mode == "🤖 Ra lệnh AI (PDFSimpli)":
             else:
                 st.image(cmd_preview_img, caption="Xem trước bản sau khi sửa / ghép", width="stretch")
 
-            changed_boxes = [o["box"] for o in st.session_state.cmd_plan_ops if o.get("enabled", True)]
+            changed_boxes = [
+                tuple(o.get("orig_box") or o["box"])
+                for o in st.session_state.cmd_plan_ops
+                if o.get("enabled", True)
+            ]
             if has_active_placement:
                 cx_p, cy_p = int(st.session_state.cmd_place_cx), int(st.session_state.cmd_place_cy)
                 hw_p = max(40, int(st.session_state.cmd_place_w) // 2)
@@ -2092,15 +2284,16 @@ elif selected_mode == "✍️ Sửa chữ chuẩn xác (Batch)":
     with col_left:
         st.markdown("#### 1️⃣ Khoanh 1 hoặc nhiều vùng chữ (tự động đọc Font/Màu/Baseline)")
         st.caption(
-            "Vẽ khung chữ nhật trên các vùng muốn sửa. Với PDF gốc sẽ đọc **100% Font/Cỡ/Màu/Baseline tức thì**; "
-            "với Ảnh/Scan sẽ tự đo **Màu mực thật & Baseline từ pixel**."
+            "Vẽ khung chữ nhật mới trực tiếp lên ảnh, hoặc bật nút **Edit** trên thanh công cụ Canvas để kéo / chỉnh kích thước các khung (kể cả khung chuyển từ Ra lệnh AI)."
         )
+
         canvas_txt_key = f"canvas_text_{st.session_state.canvas_version}_{st.session_state.current_page}_{focus_box}"
         canvas_txt = render_canvas(
             fill_color="rgba(124, 92, 255, 0.16)",
             stroke_width=2,
             stroke_color="#7C5CFF",
             background_image=canvas_bg_src,
+            initial_drawing=st.session_state.get("batch_initial_drawing"),
             update_streamlit=True,
             height=canvas_h,
             width=canvas_w,
@@ -2131,11 +2324,13 @@ elif selected_mode == "✍️ Sửa chữ chuẩn xác (Batch)":
                 ckey = f"c_{idx}"
                 if ckey in existing_map:
                     entry = dict(existing_map[ckey])
-                    if entry["box"] != rect:
+                    box_delta = max(abs(a - b) for a, b in zip(entry["box"], rect))
+                    if box_delta > 2:
                         # Box moved/resized -> re-enrich cleanly and bump _rev!
                         refreshed = _new_batch_box_entry(active_img, rect, source="canvas")
-                        if entry["text"] and not refreshed["text"]:
+                        if entry.get("preserve_text_on_resize") or (entry["text"] and not refreshed["text"]):
                             refreshed["text"] = entry["text"]
+                            refreshed["preserve_text_on_resize"] = bool(entry.get("preserve_text_on_resize"))
                         refreshed["_rev"] = int(entry.get("_rev", 0)) + 1
                         entry = refreshed
                     canvas_entries[ckey] = entry
@@ -2144,7 +2339,7 @@ elif selected_mode == "✍️ Sửa chữ chuẩn xác (Batch)":
             st.session_state.batch_boxes = {**canvas_entries, **manual_entries}
         elif st.session_state.batch_raw_rects and canvas_txt.json_data is not None:
             objs = (canvas_txt.json_data or {}).get("objects") or []
-            if len(objs) == 0:
+            if len(objs) == 0 and st.session_state.get("batch_initial_drawing") is None:
                 st.session_state.batch_raw_rects = []
                 st.session_state.batch_boxes = manual_entries
 

@@ -66,13 +66,56 @@ def normalize_canvas_json(json_data: Optional[Dict[str, Any]]) -> Optional[Dict[
     return out
 
 
+def _is_fabric_v6(st_canvas_mod: Any) -> bool:
+    ver = str(getattr(st_canvas_mod, "__version__", "") or "")
+    parts = [int(p) for p in ver.split(".")[:2] if p.isdigit()]
+    if len(parts) >= 2:
+        return (parts[0], parts[1]) >= (0, 10)
+    return hasattr(st_canvas_mod, "_REMOVED_DRAWING_MODES")
+
+
+def _normalize_initial_drawing(initial_drawing: Optional[Dict[str, Any]], fabric_v6: bool) -> Optional[Dict[str, Any]]:
+    if not isinstance(initial_drawing, dict):
+        return initial_drawing
+    objects = initial_drawing.get("objects")
+    if not isinstance(objects, list):
+        return initial_drawing
+    type_map_v6 = {"rect": "Rect", "line": "Line", "circle": "Circle", "labeledrect": "LabeledRect"}
+    norm_objs = []
+    for obj in objects:
+        if isinstance(obj, dict):
+            item = dict(obj)
+            t = str(item.get("type", "")).strip()
+            if fabric_v6:
+                item["type"] = type_map_v6.get(t.lower(), t)
+            else:
+                item["type"] = t.lower()
+            norm_objs.append(item)
+        else:
+            norm_objs.append(obj)
+    out = dict(initial_drawing)
+    out["objects"] = norm_objs
+    return out
+
+
 def render_canvas(**kwargs: Any) -> Any:
-    """Call `st_canvas`, filtering version-specific kwargs and normalizing Fabric.js JSON."""
+    """Call `st_canvas`, filtering version-specific kwargs, adapting `initial_drawing` & `drawing_mode`
+    across v0.9.x (Fabric v4/v5) and v0.13+ (Fabric v6), and normalizing returned JSON.
+    """
     _ensure_legacy_patch()
+    import streamlit_drawable_canvas as sdc
     from streamlit_drawable_canvas import st_canvas
 
     # Default to immediate realtime sync unless caller explicitly overrides
     kwargs.setdefault("update_streamlit", True)
+
+    fabric_v6 = _is_fabric_v6(sdc)
+    removed_modes = getattr(sdc, "_REMOVED_DRAWING_MODES", {})
+    if kwargs.get("drawing_mode") in removed_modes:
+        kwargs["drawing_mode"] = "rect"
+
+    if kwargs.get("initial_drawing") is not None:
+        kwargs["initial_drawing"] = _normalize_initial_drawing(kwargs["initial_drawing"], fabric_v6)
 
     sig = inspect.signature(st_canvas)
     accepted = set(sig.parameters.keys())

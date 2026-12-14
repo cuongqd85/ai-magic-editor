@@ -36,7 +36,13 @@ from core.config_store import (
     normalize_key_list,
 )
 from core.fonts import map_ai_family_to_font
-from core.image_ops import analyze_box_typography_cv, blend_inpainted_region
+from core.image_ops import (
+    analyze_box_typography_cv,
+    blend_inpainted_region,
+    deskew_image_with_matrix,
+    detect_global_document_angle,
+    map_box_affine,
+)
 
 T = TypeVar("T")
 
@@ -47,6 +53,16 @@ GEMINI_VISION_FALLBACK_ORDER: Tuple[str, ...] = (
     "gemini-3.5-flash",
     "gemini-3.7-flash",
     "gemini-3.8-flash",
+)
+
+# For box_2d localization on images: prefer full Gemini Flash tiers BEFORE flash-lite!
+GEMINI_LOCALIZATION_FALLBACK_ORDER: Tuple[str, ...] = (
+    "gemini-3.8-flash",
+    "gemini-3.7-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
 )
 
 GEMINI_IMAGE_FALLBACK_ORDER: Tuple[str, ...] = (
@@ -188,6 +204,38 @@ def _rank_vision_model(name: str) -> Tuple[int, int, int, int]:
     return (is_latest_alias, is_flash_lite, is_flash, maj * 100 + min_v)
 
 
+def _rank_vision_model_localization(name: str) -> Tuple[int, int, int, int]:
+    """Rank Gemini models for high-accuracy `box_2d` coordinate localization:
+    full Gemini Flash > Pro > flash-lite (higher spatial precision than flash-lite).
+    """
+    low = name.lower()
+    maj, min_v = _extract_version_tuple(low)
+    is_full_flash = 1 if ("flash" in low and "lite" not in low) else 0
+    is_pro = 1 if "pro" in low else 0
+    is_not_lite = 0 if "lite" in low else 1
+    return (is_full_flash, is_not_lite, is_pro, maj * 100 + min_v)
+
+
+def _is_quota_zero_free_tier_error(exc: Exception) -> bool:
+    """Detect Gemini Image Generation/Edit Free Tier quota=0 (429 RESOURCE_EXHAUSTED)."""
+    msg = f"{type(exc).__name__}: {exc}".lower()
+    has_429 = ("429" in msg) or ("resource_exhausted" in msg) or ("quota" in msg)
+    if not has_429:
+        return False
+    return any(
+        m in msg
+        for m in (
+            "limit: 0",
+            "limit:0",
+            "free_tier",
+            "free tier",
+            "quota",
+            "resource_exhausted",
+            "429",
+        )
+    )
+
+
 def _rank_image_model(name: str) -> Tuple[int, int, int]:
     low = name.lower()
     maj, min_v = _extract_version_tuple(low)
@@ -309,10 +357,16 @@ def _run_gemini_with_fallback(
     except ImportError as exc:
         raise AIClientError(f"Chưa cài thư viện google-genai: {exc}") from exc
 
-    live_v, live_i = _discover_live_gemini_models_cached(keys) if kind in ("vision", "image") else ([], [])
-    live_list = live_i if kind == "image" else live_v
+    live_v, live_i = _discover_live_gemini_models_cached(keys) if kind in ("vision", "vision_loc", "image") else ([], [])
+    if kind == "image":
+        live_list = live_i
+    elif kind == "vision_loc":
+        live_list = sorted(live_v, key=_rank_vision_model_localization, reverse=True)
+    else:
+        live_list = live_v
     models_to_try = _build_model_chain(primary_model, fallback_models, live_models=live_list, kind=kind)
     errors: List[str] = []
+    saw_quota_zero_image = False
     now = time.time()
 
     for m_idx, mdl in enumerate(models_to_try):
@@ -320,7 +374,7 @@ def _run_gemini_with_fallback(
             try:
                 client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=timeout_ms))
                 result = call_fn(client, mdl)
-                if kind in ("vision", "image"):
+                if kind in ("vision", "vision_loc", "image"):
                     _LAST_GOOD_GEMINI_MODEL[kind] = mdl
                 meta = {
                     "provider": "gemini",
@@ -334,6 +388,8 @@ def _run_gemini_with_fallback(
                 }
                 return result, meta
             except Exception as exc:
+                if kind == "image" and _is_quota_zero_free_tier_error(exc):
+                    saw_quota_zero_image = True
                 short_err = _summarize_short_error(exc)
                 errors.append(f"{mdl} [Key {k_idx}]: {short_err}")
                 if _is_permanent_model_error(exc):
@@ -345,6 +401,18 @@ def _run_gemini_with_fallback(
                 continue
 
     detail = " | ".join(errors[-5:])
+    if kind == "image" and saw_quota_zero_image:
+        raise AIClientError(
+            "🚫 Gemini Image Edit bị chặn 429 Free Tier (quota = 0): Google hiện khóa tính năng "
+            "tạo/chỉnh ảnh trực tiếp (Image Generation/Edit) trên gói Free chưa bật Billing.\n\n"
+            "💡 Giải pháp miễn phí ngay lập tức:\n"
+            "1) Dùng nút **✨ Thực thi Lệnh AI (Khớp chữ v3.0 — Auto-Deskew + Xóa nền Gradient + 2-Pass)** "
+            "để sửa chữ miễn phí, sắc nét 100% không cần Gemini Image Edit.\n"
+            "2) Hoặc cấu hình **☁️ Cloudflare Workers AI Free (10.000 neurons/ngày)** ở Sidebar "
+            "(mục AI Miễn phí) để xóa vật thể / Inpaint miễn phí.\n"
+            "3) Hoặc bật Billing cho Google AI Studio Project nếu muốn mở khóa Gemini Image Edit.\n"
+            f"(Chi tiết API: {detail})"
+        )
     raise AIClientError(
         f"Lỗi {operation_label} (đã thử {len(models_to_try)} model × {len(keys)} Key): {detail}. "
         "Gợi ý: Hãy thêm 1 Key dự phòng miễn phí (GitHub Models / OpenRouter / Groq) ở Sidebar để tự động thay thế."
@@ -461,14 +529,19 @@ def _run_vision_json_smart(
     images_bytes_and_mime: Sequence[Tuple[bytes, str]],
     backup_cfg: Optional[Dict[str, Any]] = None,
     operation_label: str = "AI Vision",
+    task_type: str = "general",
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Unified multi-provider Vision JSON executor supporting BOTH:
     - Direct user selection: `gemini` | `github` | `openrouter` | `groq` | `custom`
-    - Automatic full failover chain (`auto`):
-      Gemini (multi-model/key) -> GitHub Models (GPT-4o/4.1) -> OpenRouter (Qwen-VL/Mistral :free) -> Groq -> Custom!
+    - Automatic task-aware failover chain (`auto`):
+      * `task_type="localization"` (`box_2d` coordinate tasks on images):
+        GitHub Models (GPT-4o) -> OpenRouter (Qwen2.5-VL-72B) -> Gemini (Full Flash -> flash-lite) -> Groq -> Custom!
+      * `task_type="general"` (PDF line planner, cropped-box OCR):
+        Gemini (auto-latest) -> GitHub Models -> OpenRouter -> Groq -> Custom!
     """
     bcfg = backup_cfg or {}
     mode = str(bcfg.get("vision_provider_mode", "auto")).strip().lower()
+    is_loc = (task_type or "general").strip().lower() == "localization"
 
     has_gemini = bool(normalize_key_list(api_keys))
     gh_key = str(bcfg.get("github_models_key", "")).strip()
@@ -512,8 +585,9 @@ def _run_vision_json_smart(
             api_keys=api_keys,
             call_fn=_invoke,
             primary_model=gemini_model,
-            fallback_models=GEMINI_VISION_FALLBACK_ORDER,
+            fallback_models=GEMINI_LOCALIZATION_FALLBACK_ORDER if is_loc else GEMINI_VISION_FALLBACK_ORDER,
             operation_label=operation_label,
+            kind="vision_loc" if is_loc else "vision",
         )
         raw_txt = getattr(resp, "text", None) or ""
         if not raw_txt:
@@ -588,18 +662,32 @@ def _run_vision_json_smart(
     if mode in direct_map:
         return direct_map[mode]()
 
-    # Automatic failover chain: Gemini -> GitHub Models -> OpenRouter -> Groq -> Custom
+    # Automatic task-aware failover chain
     candidates: List[Tuple[str, Callable[[], Tuple[Dict[str, Any], Dict[str, Any]]]]] = []
-    if has_gemini:
-        candidates.append(("Gemini", _run_gemini))
-    if gh_key:
-        candidates.append(("GitHub Models", _run_github))
-    if or_key:
-        candidates.append(("OpenRouter", _run_openrouter))
-    if gq_key:
-        candidates.append(("Groq", _run_groq))
-    if cu_key and cu_url and cu_model:
-        candidates.append(("Custom", _run_custom))
+    if is_loc:
+        # High-precision box_2d localization priority: GitHub GPT-4o -> OpenRouter Qwen-VL-72B -> Gemini Full Flash -> Groq -> Custom
+        if gh_key:
+            candidates.append(("GitHub Models", _run_github))
+        if or_key:
+            candidates.append(("OpenRouter", _run_openrouter))
+        if has_gemini:
+            candidates.append(("Gemini", _run_gemini))
+        if gq_key:
+            candidates.append(("Groq", _run_groq))
+        if cu_key and cu_url and cu_model:
+            candidates.append(("Custom", _run_custom))
+    else:
+        # General OCR & PDF line planner: Gemini auto-latest first for speed
+        if has_gemini:
+            candidates.append(("Gemini", _run_gemini))
+        if gh_key:
+            candidates.append(("GitHub Models", _run_github))
+        if or_key:
+            candidates.append(("OpenRouter", _run_openrouter))
+        if gq_key:
+            candidates.append(("Groq", _run_groq))
+        if cu_key and cu_url and cu_model:
+            candidates.append(("Custom", _run_custom))
 
     if not candidates:
         raise AIClientError(
@@ -613,6 +701,9 @@ def _run_vision_json_smart(
             if idx_p > 0:
                 meta["provider_fallback_triggered"] = True
                 meta["fallback_triggered"] = True
+            else:
+                # Primary selected provider succeeded cleanly
+                meta["fallback_triggered"] = bool(meta.get("model_fallback_triggered", False))
             return data, meta
         except Exception as exc:
             errs.append(f"[{label}] {str(exc)[:140]}")
@@ -955,8 +1046,15 @@ def _calibrate_box2d_ops(
     roi_offset: Tuple[int, int] = (0, 0),
     roi_size: Optional[Tuple[int, int]] = None,
     source_tag: str = "image+cv",
+    force_upright: bool = False,
+    m_inv: Optional[np.ndarray] = None,
+    orig_size: Optional[Tuple[int, int]] = None,
+    deskew_angle: float = 0.0,
 ) -> List[Dict[str, Any]]:
-    """Convert normalized 0..1000 `box_2d` operations into full-image CV-calibrated specs."""
+    """Convert normalized 0..1000 `box_2d` operations into full-image CV-calibrated specs.
+    When `force_upright=True` (Global Auto-Deskewed image at 0°), keeps `rotation_deg=0.0` in
+    deskewed space and records `orig_box` + `orig_rotation_deg` for original-image mapping/Canvas handoff.
+    """
     img_w, img_h = full_img.size
     ox, oy = roi_offset
     rw, rh = roi_size if roi_size is not None else (img_w, img_h)
@@ -995,6 +1093,7 @@ def _calibrate_box2d_ops(
             font_name=mapped_font,
             bold=is_bold,
             italic=is_italic,
+            force_upright=force_upright,
         )
 
         override_hex = op.get("override_color_hex")
@@ -1010,12 +1109,15 @@ def _calibrate_box2d_ops(
         if align not in ("left", "center", "right"):
             align = cv_info["alignment"]
 
-        try:
-            ai_rot = max(-45.0, min(45.0, float(op.get("rotation_deg", 0.0))))
-        except Exception:
-            ai_rot = 0.0
-        cv_rot = float(cv_info.get("rotation_deg", 0.0))
-        eff_rot = cv_rot if abs(cv_rot) >= 1.2 else (ai_rot if abs(ai_rot) >= 1.2 else 0.0)
+        if force_upright:
+            eff_rot = 0.0
+        else:
+            try:
+                ai_rot = max(-45.0, min(45.0, float(op.get("rotation_deg", 0.0))))
+            except Exception:
+                ai_rot = 0.0
+            cv_rot = float(cv_info.get("rotation_deg", 0.0))
+            eff_rot = cv_rot if abs(cv_rot) >= 1.2 else (ai_rot if abs(ai_rot) >= 1.2 else 0.0)
 
         from core.image_ops import hex_to_rgb as _h2r
 
@@ -1025,6 +1127,12 @@ def _calibrate_box2d_ops(
         bg_luma = 0.299 * br + 0.587 * bg_c + 0.114 * bb_c
         use_mult = cv_info["est_noise"] >= 1.5 and (ink_luma < bg_luma - 30.0) and (ink_luma < 155.0)
 
+        orig_box = (
+            map_box_affine(box, m_inv, orig_size)
+            if (m_inv is not None and orig_size is not None)
+            else box
+        )
+
         calibrated.append(
             {
                 "id": idx,
@@ -1032,6 +1140,8 @@ def _calibrate_box2d_ops(
                 "enabled": True,
                 "action": action,
                 "box": box,
+                "orig_box": orig_box,
+                "orig_rotation_deg": round(float(deskew_angle), 1) if force_upright else round(eff_rot, 1),
                 "ink_box": cv_info["ink_box"],
                 "baseline_y": cv_info["baseline_y"],
                 "old_text": old_txt,
@@ -1053,16 +1163,18 @@ def _calibrate_box2d_ops(
             }
         )
 
-    # Consensus tilt propagation across a tilted card/document
-    tilted_vals = [float(o["rotation_deg"]) for o in calibrated if abs(float(o.get("rotation_deg", 0.0))) >= 1.5]
-    if len(tilted_vals) >= 2:
-        med_tilt = round(float(np.median(tilted_vals)), 1)
-        same_sign = [v for v in tilted_vals if (v * med_tilt > 0) and abs(v - med_tilt) <= 4.5]
-        if len(same_sign) >= 2:
-            for o in calibrated:
-                if abs(float(o.get("rotation_deg", 0.0))) < 1.2:
-                    o["rotation_deg"] = med_tilt
-                    o["baseline_y"] = None
+    # Consensus tilt propagation across a tilted card/document (only when NOT already deskewed to 0°)
+    if not force_upright:
+        tilted_vals = [float(o["rotation_deg"]) for o in calibrated if abs(float(o.get("rotation_deg", 0.0))) >= 1.5]
+        if len(tilted_vals) >= 2:
+            med_tilt = round(float(np.median(tilted_vals)), 1)
+            same_sign = [v for v in tilted_vals if (v * med_tilt > 0) and abs(v - med_tilt) <= 4.5]
+            if len(same_sign) >= 2:
+                for o in calibrated:
+                    if abs(float(o.get("rotation_deg", 0.0))) < 1.2:
+                        o["rotation_deg"] = med_tilt
+                        o["orig_rotation_deg"] = med_tilt
+                        o["baseline_y"] = None
 
     return calibrated
 
@@ -1074,17 +1186,37 @@ def plan_command_on_image_gemini(
     model: str = "gemini-2.5-flash",
     roi_box: Optional[Tuple[int, int, int, int]] = None,
     backup_cfg: Optional[Dict[str, Any]] = None,
+    auto_deskew: bool = True,
 ) -> Dict[str, Any]:
-    """PDFSimpli-style Command Planner for Images & Scanned PDFs (optionally restricted to `roi_box`)."""
-    if roi_box is not None:
-        rx1, ry1, rx2, ry2 = roi_box
-        target_img = full_img.convert("RGB").crop((rx1, ry1, rx2, ry2))
+    """PDFSimpli-style Command Planner for Images & Scanned PDFs (v3.0):
+    - Automatically detects global document tilt (`|theta| >= 1.5°`).
+    - When tilted, deskews the full image to 0° BEFORE sending to Vision AI for `box_2d`
+      localization & CV calibration, returning `deskew_img`, `deskew_m_fwd`, `deskew_m_inv`
+      so downstream 2-Pass rendering + Reverse ROI Composite keeps 100% original sharpness!
+    - Prioritizes high-precision localization providers (GitHub GPT-4o -> OpenRouter Qwen-VL-72B -> Gemini Full Flash).
+    """
+    orig_rgb = full_img.convert("RGB")
+    deskew_angle = detect_global_document_angle(orig_rgb) if auto_deskew else 0.0
+    use_deskew = abs(deskew_angle) >= 1.5
+
+    if use_deskew:
+        work_full_img, m_fwd, m_inv = deskew_image_with_matrix(orig_rgb, deskew_angle)
+        work_roi = map_box_affine(roi_box, m_fwd, work_full_img.size) if roi_box is not None else None
+    else:
+        work_full_img = orig_rgb
+        m_fwd = None
+        m_inv = None
+        work_roi = roi_box
+
+    if work_roi is not None:
+        rx1, ry1, rx2, ry2 = work_roi
+        target_img = work_full_img.crop((rx1, ry1, rx2, ry2))
         roi_offset = (rx1, ry1)
         roi_size = target_img.size
     else:
-        target_img = full_img.convert("RGB")
+        target_img = work_full_img
         roi_offset = (0, 0)
-        roi_size = full_img.size
+        roi_size = work_full_img.size
 
     jpeg_bytes, _ = _pil_to_jpeg_bytes(target_img, max_side=1600, quality=92)
 
@@ -1119,7 +1251,7 @@ Return ONLY a valid JSON object with this exact schema:
 CRITICAL bounding box rules:
 - `box_2d` MUST be `[ymin, xmin, ymax, xmax]` normalized to integers in `[0, 1000]` (0=top/left, 1000=bottom/right).
 - Wrap `box_2d` STRICTLY tightly around ONLY the exact value/words being replaced!
-- NEVER include preceding labels (e.g. do NOT include 'Ngày sinh:', 'Trường:', 'Chuyên ngành:', 'GPA tích lũy:' if only the value after the colon changes!), NEVER include nearby barcodes, icons, stars, or neighboring lines!"""
+- NEVER include preceding labels (e.g. do NOT include 'Ngày sinh:', 'Trường:', 'Chuyên ngành:', 'GPA tích lũy:', 'HỌC LỰC:' if only the value after the colon changes!), NEVER include nearby barcodes, icons, stars, or neighboring lines!"""
 
     data, meta = _run_vision_json_smart(
         api_keys=api_key,
@@ -1128,15 +1260,20 @@ CRITICAL bounding box rules:
         images_bytes_and_mime=[(jpeg_bytes, "image/jpeg")],
         backup_cfg=backup_cfg,
         operation_label="AI Image Command Planner",
+        task_type="localization",
     )
 
     raw_ops = data.get("operations") if isinstance(data.get("operations"), list) else []
     calibrated_ops = _calibrate_box2d_ops(
         raw_ops=raw_ops,
-        full_img=full_img,
+        full_img=work_full_img,
         roi_offset=roi_offset,
         roi_size=roi_size,
-        source_tag=f"{meta.get('provider', 'gemini')}+cv",
+        source_tag=f"{meta.get('provider', 'gemini')}+cv" + ("+deskew" if use_deskew else ""),
+        force_upright=use_deskew,
+        m_inv=m_inv,
+        orig_size=orig_rgb.size,
+        deskew_angle=deskew_angle,
     )
 
     return {
@@ -1145,6 +1282,10 @@ CRITICAL bounding box rules:
         "needs_visual_ai": bool(data.get("needs_visual_ai", False)),
         "visual_prompt": str(data.get("visual_prompt", "")),
         "operations": calibrated_ops,
+        "deskew_angle": deskew_angle if use_deskew else 0.0,
+        "deskew_img": work_full_img if use_deskew else None,
+        "deskew_m_fwd": m_fwd,
+        "deskew_m_inv": m_inv,
         "_meta": meta,
     }
 
@@ -1197,6 +1338,7 @@ Rules:
         images_bytes_and_mime=[(jpeg_bytes, "image/jpeg")],
         backup_cfg=backup_cfg,
         operation_label="AI Region Scanner",
+        task_type="localization",
     )
 
     raw_regions = data.get("regions") if isinstance(data.get("regions"), list) else []
@@ -1278,6 +1420,7 @@ Rules:
         images_bytes_and_mime=[(doc_jpeg, "image/jpeg"), (ov_jpeg, "image/jpeg")],
         backup_cfg=backup_cfg,
         operation_label="AI Image Placement Planner",
+        task_type="localization",
     )
 
     ox, oy = roi_offset
