@@ -688,36 +688,45 @@ with st.sidebar:
                         st.error(str(err))
 
         base_vision_models = [
-            "gemini-2.5-flash",
-            "gemini-2.5-flash-lite",
-            "gemini-2.5-pro",
-            "gemini-3.5-flash",
+            "auto",
             "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
+            "gemini-3.6-flash",
+            "gemini-3.5-flash",
+            "gemini-3.7-flash",
+            "gemini-3.8-flash",
         ]
-        gemini_vision_models = list(dict.fromkeys(st.session_state.discovered_vision_models + base_vision_models))
-        cur_gv = cfg.get("gemini_vision_model", "gemini-2.5-flash")
+        gemini_vision_models = list(dict.fromkeys(["auto"] + st.session_state.discovered_vision_models + base_vision_models))
+        cur_gv = cfg.get("gemini_vision_model", "auto")
         if cur_gv not in gemini_vision_models:
-            gemini_vision_models.insert(0, cur_gv)
+            gemini_vision_models.insert(1, cur_gv)
         gv_model = st.selectbox(
             "Gemini Nhận diện & Ra lệnh",
             gemini_vision_models,
             index=gemini_vision_models.index(cur_gv),
-            help="Tự động chuyển sang model Gemini khác nếu model đang chọn bị quá tải 503 hoặc hết quota 429.",
+            format_func=lambda m: "⚡ auto (Tự động chọn model mới nhất hỗ trợ)" if m == "auto" else m,
+            help="Chế độ 'auto' tự động quét danh sách model mới nhất từ API, bỏ qua model cũ 2.5 và tự ghi nhớ model đang chạy ổn định nhất.",
         )
         gv_custom = st.text_input("Hoặc nhập tên Model Vision tùy chỉnh", value="", placeholder="Để trống nếu dùng mục trên")
         eff_gv_model = gv_custom.strip() or gv_model
 
         base_img_models = [
-            "gemini-2.5-flash-image",
-            "gemini-3.1-flash-image",
+            "auto",
             "gemini-3.1-flash-lite-image",
+            "gemini-3.1-flash-image",
             "gemini-3-pro-image",
+            "gemini-nano-banana-3",
         ]
-        gemini_img_models = list(dict.fromkeys(st.session_state.discovered_image_models + base_img_models))
-        cur_gi = cfg.get("gemini_image_model", "gemini-2.5-flash-image")
+        gemini_img_models = list(dict.fromkeys(["auto"] + st.session_state.discovered_image_models + base_img_models))
+        cur_gi = cfg.get("gemini_image_model", "auto")
         if cur_gi not in gemini_img_models:
-            gemini_img_models.insert(0, cur_gi)
-        gi_model = st.selectbox("Gemini Xóa vật thể (Image)", gemini_img_models, index=gemini_img_models.index(cur_gi))
+            gemini_img_models.insert(1, cur_gi)
+        gi_model = st.selectbox(
+            "Gemini Xóa vật thể (Image)",
+            gemini_img_models,
+            index=gemini_img_models.index(cur_gi),
+            format_func=lambda m: "⚡ auto (Tự động chọn model ảnh mới nhất hỗ trợ)" if m == "auto" else m,
+        )
         gi_custom = st.text_input("Hoặc nhập tên Model Image tùy chỉnh", value="", placeholder="Để trống nếu dùng mục trên")
         eff_gi_model = gi_custom.strip() or gi_model
 
@@ -1157,7 +1166,7 @@ st.session_state.active_mode = selected_mode
 with ms_col2:
     provider_opts = [
         ("auto", "⚡ AI: Tự động (Gemini → GitHub → OpenRouter)"),
-        ("gemini", f"💎 Gemini ({cfg.get('gemini_vision_model', 'gemini-2.5-flash')})" + ("" if gemini_ok else " [chưa có Key]")),
+        ("gemini", f"💎 Gemini ({'auto-latest' if cfg.get('gemini_vision_model', 'auto') == 'auto' else cfg.get('gemini_vision_model')})" + ("" if gemini_ok else " [chưa có Key]")),
         ("github", f"🐙 GitHub Models ({cfg.get('github_models_model', 'openai/gpt-4o')})" + ("" if github_ok else " [chưa có Key]")),
         ("openrouter", f"🌐 OpenRouter ({str(cfg.get('openrouter_model', 'qwen-vl:free')).split('/')[-1]})" + ("" if openrouter_ok else " [chưa có Key]")),
     ]
@@ -1618,7 +1627,7 @@ if selected_mode == "🤖 Ra lệnh AI (PDFSimpli)":
                         overlay_img=st.session_state.cmd_attach_orig,
                         command=user_cmd,
                         roi_box=active_cmd_roi,
-                        model=cfg.get("gemini_vision_model", "gemini-2.5-flash"),
+                        model=cfg.get("gemini_vision_model", "auto"),
                         backup_cfg=cfg,
                     )
                     st.session_state.cmd_last_provider_note = _format_provider_note(pl_res.get("_meta"))
@@ -1642,7 +1651,7 @@ if selected_mode == "🤖 Ra lệnh AI (PDFSimpli)":
                                     command=user_cmd,
                                     pdf_lines=pdf_lines_current,
                                     page_img=active_img,
-                                    model=cfg.get("gemini_vision_model", "gemini-2.5-flash"),
+                                    model=cfg.get("gemini_vision_model", "auto"),
                                     backup_cfg=cfg,
                                 )
                                 t_ops = resolve_pdf_command_operations(
@@ -1658,7 +1667,7 @@ if selected_mode == "🤖 Ra lệnh AI (PDFSimpli)":
                                     api_key=gemini_keys_active,
                                     command=user_cmd,
                                     full_img=active_img,
-                                    model=cfg.get("gemini_vision_model", "gemini-2.5-flash"),
+                                    model=cfg.get("gemini_vision_model", "auto"),
                                     roi_box=active_cmd_roi,
                                     backup_cfg=cfg,
                                 )
@@ -1683,7 +1692,7 @@ if selected_mode == "🤖 Ra lệnh AI (PDFSimpli)":
                             command=user_cmd,
                             pdf_lines=pdf_lines_current,
                             page_img=active_img,
-                            model=cfg.get("gemini_vision_model", "gemini-2.5-flash"),
+                            model=cfg.get("gemini_vision_model", "auto"),
                             backup_cfg=cfg,
                         )
                         resolved_ops = resolve_pdf_command_operations(
@@ -1699,7 +1708,7 @@ if selected_mode == "🤖 Ra lệnh AI (PDFSimpli)":
                             api_key=gemini_keys_active,
                             command=user_cmd,
                             full_img=active_img,
-                            model=cfg.get("gemini_vision_model", "gemini-2.5-flash"),
+                            model=cfg.get("gemini_vision_model", "auto"),
                             roi_box=active_cmd_roi,
                             backup_cfg=cfg,
                         )
@@ -1718,7 +1727,7 @@ if selected_mode == "🤖 Ra lệnh AI (PDFSimpli)":
                             api_key=gemini_keys_active,
                             original_img=active_img,
                             instruction=plan.get("visual_prompt") or user_cmd,
-                            model=cfg.get("gemini_image_model", "gemini-2.5-flash-image"),
+                            model=cfg.get("gemini_image_model", "auto"),
                         )
                         st.session_state.cmd_last_provider_note = _format_provider_note(v_meta)
                         st.session_state.cmd_visual_preview = vis_out
@@ -1737,7 +1746,7 @@ if selected_mode == "🤖 Ra lệnh AI (PDFSimpli)":
                         api_key=gemini_keys_active,
                         original_img=active_img,
                         instruction=user_cmd,
-                        model=cfg.get("gemini_image_model", "gemini-2.5-flash-image"),
+                        model=cfg.get("gemini_image_model", "auto"),
                     )
                     st.session_state.cmd_last_provider_note = _format_provider_note(v_meta)
                     st.session_state.cmd_visual_preview = vis_out
@@ -1784,7 +1793,7 @@ if selected_mode == "🤖 Ra lệnh AI (PDFSimpli)":
                                 api_key=gemini_keys_active,
                                 full_img=active_img,
                                 roi_box=active_cmd_roi,
-                                model=cfg.get("gemini_vision_model", "gemini-2.5-flash"),
+                                model=cfg.get("gemini_vision_model", "auto"),
                                 backup_cfg=cfg,
                             )
                             st.session_state.cmd_last_provider_note = _format_provider_note(s_meta)
@@ -2190,7 +2199,7 @@ elif selected_mode == "✍️ Sửa chữ chuẩn xác (Batch)":
                             api_key=gemini_keys_active,
                             full_img=active_img,
                             box=entry["box"],
-                            model=cfg.get("gemini_vision_model", "gemini-2.5-flash"),
+                            model=cfg.get("gemini_vision_model", "auto"),
                             backup_cfg=cfg,
                         )
                         _apply_ai_analysis_to_entry(entry, info)
@@ -2254,7 +2263,7 @@ elif selected_mode == "✍️ Sửa chữ chuẩn xác (Batch)":
                                     api_key=gemini_keys_active,
                                     full_img=active_img,
                                     box=entry["box"],
-                                    model=cfg.get("gemini_vision_model", "gemini-2.5-flash"),
+                                    model=cfg.get("gemini_vision_model", "auto"),
                                     backup_cfg=cfg,
                                 )
                                 _apply_ai_analysis_to_entry(entry, info)
@@ -2272,7 +2281,7 @@ elif selected_mode == "✍️ Sửa chữ chuẩn xác (Batch)":
                                         original_img=active_img,
                                         mask_img=box_mask,
                                         custom_prompt="Erase text inside marked area and restore clean paper texture without damaging table lines.",
-                                        model=cfg.get("gemini_image_model", "gemini-2.5-flash-image"),
+                                        model=cfg.get("gemini_image_model", "auto"),
                                     )
                                 elif cfg.get("replicate_api_key"):
                                     cleaned = inpaint_with_replicate(
@@ -2570,7 +2579,7 @@ elif selected_mode == "🧹 Xóa vật thể (Inpaint)":
                             original_img=active_img,
                             mask_img=mask_img,
                             custom_prompt=inpaint_prompt,
-                            model=cfg.get("gemini_image_model", "gemini-2.5-flash-image"),
+                            model=cfg.get("gemini_image_model", "auto"),
                             feather_px=feather_px,
                             return_meta=True,
                         )

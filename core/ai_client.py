@@ -41,18 +41,26 @@ from core.image_ops import analyze_box_typography_cv, blend_inpainted_region
 T = TypeVar("T")
 
 GEMINI_VISION_FALLBACK_ORDER: Tuple[str, ...] = (
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
-    "gemini-3.5-flash",
     "gemini-3.5-flash-lite",
-    "gemini-2.5-pro",
+    "gemini-3.1-flash-lite",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
+    "gemini-3.7-flash",
+    "gemini-3.8-flash",
 )
 
 GEMINI_IMAGE_FALLBACK_ORDER: Tuple[str, ...] = (
-    "gemini-2.5-flash-image",
-    "gemini-3.1-flash-image",
     "gemini-3.1-flash-lite-image",
+    "gemini-3.1-flash-image",
+    "gemini-3-pro-image",
+    "gemini-nano-banana-3",
+    "gemini-nano-banana-2.1",
 )
+
+# Runtime caches: discovered live models (30m), sticky last-working model, and cooldown for 503/504/404 models
+_LIVE_MODELS_CACHE: Dict[str, Tuple[float, List[str], List[str]]] = {}
+_LAST_GOOD_GEMINI_MODEL: Dict[str, str] = {}
+_MODEL_COOLDOWN_UNTIL: Dict[str, float] = {}
 
 
 class AIClientError(RuntimeError):
@@ -108,46 +116,172 @@ def _extract_json_block(text: str) -> Dict[str, Any]:
 
 
 def _is_model_level_error(exc: Exception) -> bool:
-    """Return True if the error is model-wide (503 high demand / 404 model not found)
-    so we should immediately switch to the next fallback model instead of trying all keys on the same broken model.
+    """Return True if the error is model-wide (503 high demand / 504 deadline / 404 deprecated)
+    so we immediately switch to the next working model instead of trying all keys on the same broken model.
     """
     msg = f"{type(exc).__name__}: {exc}".lower()
     return any(
         m in msg
         for m in (
             "503",
+            "504",
             "unavailable",
             "high demand",
             "overloaded",
+            "deadline",
+            "timed out",
+            "timeout",
             "404",
             "not_found",
             "not found",
+            "no longer available",
             "is not supported",
         )
     )
+
+
+def _is_permanent_model_error(exc: Exception) -> bool:
+    msg = f"{type(exc).__name__}: {exc}".lower()
+    return any(m in msg for m in ("404", "not_found", "no longer available", "is not supported"))
 
 
 def _summarize_short_error(exc: Exception) -> str:
     txt = str(exc).strip().replace("\n", " ")
     if "503" in txt or "UNAVAILABLE" in txt or "high demand" in txt.lower():
         return "503 Model quá tải tạm thời"
+    if "504" in txt or "DEADLINE_EXCEEDED" in txt or "timeout" in txt.lower():
+        return "504 Model phản hồi quá lâu"
     if "429" in txt or "RESOURCE_EXHAUSTED" in txt:
         return "429 Hết hạn mức (Quota Exceeded)"
     if "401" in txt or "403" in txt or "API_KEY_INVALID" in txt:
         return "Lỗi xác thực Key (401/403)"
-    if "404" in txt or "NOT_FOUND" in txt:
-        return f"Model không khả dụng (404)"
+    if "404" in txt or "NOT_FOUND" in txt or "no longer available" in txt.lower():
+        return "Model không còn hỗ trợ (404)"
     return txt[:160]
 
 
-def _build_model_chain(primary: str, defaults: Sequence[str]) -> List[str]:
+def _extract_version_tuple(model_name: str) -> Tuple[int, int]:
+    m = re.search(r"gemini-(\d+)(?:\.(\d+))?", model_name.lower())
+    if m:
+        return int(m.group(1)), int(m.group(2) or 0)
+    m2 = re.search(r"nano-banana-(\d+)(?:\.(\d+))?", model_name.lower())
+    if m2:
+        return int(m2.group(1)), int(m2.group(2) or 0)
+    return (0, 0)
+
+
+def _is_deprecated_legacy_gemini(model_name: str) -> bool:
+    """Filter out legacy <=2.5 models from auto-discovery (Google deprecated 2.5 for new AQ keys)."""
+    maj, min_v = _extract_version_tuple(model_name)
+    if maj > 0 and (maj < 3):
+        return True
+    return False
+
+
+def _rank_vision_model(name: str) -> Tuple[int, int, int, int]:
+    low = name.lower()
+    maj, min_v = _extract_version_tuple(low)
+    # Prioritize fast reliable flash-lite & latest flash tiers on Gemini 3.x+
+    is_latest_alias = 1 if "latest" in low else 0
+    is_flash_lite = 1 if "flash-lite" in low else 0
+    is_flash = 1 if "flash" in low else 0
+    return (is_latest_alias, is_flash_lite, is_flash, maj * 100 + min_v)
+
+
+def _rank_image_model(name: str) -> Tuple[int, int, int]:
+    low = name.lower()
+    maj, min_v = _extract_version_tuple(low)
+    is_flash_image = 1 if "flash" in low and "image" in low else 0
+    is_image = 1 if "image" in low else 0
+    return (is_flash_image, is_image, maj * 100 + min_v)
+
+
+def _discover_live_gemini_models_cached(keys: Sequence[str]) -> Tuple[List[str], List[str]]:
+    """Query `client.models.list()` once per 30 minutes to get live supported latest models."""
+    if not keys:
+        return [], []
+    cache_key = mask_api_key(keys[0])
+    now = time.time()
+    cached = _LIVE_MODELS_CACHE.get(cache_key)
+    if cached and (now - cached[0]) < 1800.0:
+        return cached[1], cached[2]
+
+    try:
+        from google import genai
+        from google.genai import types
+
+        client = genai.Client(api_key=keys[0], http_options=types.HttpOptions(timeout=8000))
+        v_raw: List[str] = []
+        i_raw: List[str] = []
+        for m in client.models.list():
+            name = str(getattr(m, "name", "") or "")
+            if name.startswith("models/"):
+                name = name[len("models/") :]
+            low = name.lower()
+            if "gemini" not in low:
+                continue
+            if any(skip in low for skip in ("embedding", "aqa", "tts", "live", "native-audio", "omni")):
+                continue
+            if _is_deprecated_legacy_gemini(name):
+                continue
+            if "image" in low or "nano-banana" in low:
+                i_raw.append(name)
+            else:
+                v_raw.append(name)
+
+        v_sorted = sorted(set(v_raw), key=_rank_vision_model, reverse=True)
+        i_sorted = sorted(set(i_raw), key=_rank_image_model, reverse=True)
+        _LIVE_MODELS_CACHE[cache_key] = (now, v_sorted, i_sorted)
+        return v_sorted, i_sorted
+    except Exception:
+        return [], []
+
+
+def _build_model_chain(
+    primary: str,
+    defaults: Sequence[str],
+    live_models: Sequence[str] = (),
+    kind: str = "vision",
+) -> List[str]:
+    """Build an intelligent ordered model chain:
+    - If `primary` is `'auto'` (or empty/legacy 2.5), automatically prioritizes the sticky
+      last-working model -> live latest supported models -> static 3.x fallbacks!
+    - Moves temporarily cooled-down (503/504) models to the end and skips 404 models.
+    """
     chain: List[str] = []
-    if primary and primary.strip():
-        chain.append(primary.strip())
+    p_clean = (primary or "").strip()
+    is_auto = (not p_clean) or p_clean.lower() in ("auto", "latest", "gemini-flash-latest")
+
+    if not is_auto:
+        chain.append(p_clean)
+
+    # Sticky last-working model goes first in auto mode -> instant <1s response!
+    sticky = _LAST_GOOD_GEMINI_MODEL.get(kind)
+    if sticky and sticky not in chain:
+        chain.append(sticky)
+
+    for m in live_models:
+        if m not in chain:
+            chain.append(m)
     for m in defaults:
         if m not in chain:
             chain.append(m)
-    return chain
+
+    now = time.time()
+    healthy: List[str] = []
+    cooling: List[str] = []
+    for m in chain:
+        until = _MODEL_COOLDOWN_UNTIL.get(m, 0.0)
+        if until <= now:
+            healthy.append(m)
+        elif (until - now) < 3600.0:
+            # Temporary 503/504 cooldown: keep at the tail as last resort
+            cooling.append(m)
+        # Else (>=1h cooldown = permanent 404): drop from auto chain unless explicitly chosen
+        elif not is_auto and m == p_clean:
+            cooling.append(m)
+
+    return healthy + cooling or chain
 
 
 def _run_gemini_with_fallback(
@@ -156,10 +290,12 @@ def _run_gemini_with_fallback(
     primary_model: str,
     fallback_models: Sequence[str] = GEMINI_VISION_FALLBACK_ORDER,
     operation_label: str = "Gemini API",
+    kind: str = "vision",
+    timeout_ms: int = 28000,
 ) -> Tuple[T, Dict[str, Any]]:
-    """Execute a `google-genai` call across BOTH fallback models AND backup API keys.
-    - On 503 / 404 (model overloaded or unavailable), immediately moves to the next model!
-    - On 429 / auth error, moves to the next API key, and if all keys fail on that model, moves to the next model!
+    """Execute a `google-genai` call across auto-discovered latest live models AND backup API keys.
+    - Automatically discovers latest supported models via `client.models.list()` when `primary_model='auto'`.
+    - Fails fast on 503/504/404 and caches the sticky working model for instant follow-up calls!
     """
     keys = normalize_key_list(api_keys)
     if not keys:
@@ -169,17 +305,23 @@ def _run_gemini_with_fallback(
 
     try:
         from google import genai
+        from google.genai import types
     except ImportError as exc:
         raise AIClientError(f"Chưa cài thư viện google-genai: {exc}") from exc
 
-    models_to_try = _build_model_chain(primary_model, fallback_models)
+    live_v, live_i = _discover_live_gemini_models_cached(keys) if kind in ("vision", "image") else ([], [])
+    live_list = live_i if kind == "image" else live_v
+    models_to_try = _build_model_chain(primary_model, fallback_models, live_models=live_list, kind=kind)
     errors: List[str] = []
+    now = time.time()
 
     for m_idx, mdl in enumerate(models_to_try):
         for k_idx, key in enumerate(keys, start=1):
             try:
-                client = genai.Client(api_key=key)
+                client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=timeout_ms))
                 result = call_fn(client, mdl)
+                if kind in ("vision", "image"):
+                    _LAST_GOOD_GEMINI_MODEL[kind] = mdl
                 meta = {
                     "provider": "gemini",
                     "used_model": mdl,
@@ -194,16 +336,18 @@ def _run_gemini_with_fallback(
             except Exception as exc:
                 short_err = _summarize_short_error(exc)
                 errors.append(f"{mdl} [Key {k_idx}]: {short_err}")
-                # If the model itself is overloaded (503) or missing (404), skip remaining keys and try next model immediately!
-                if _is_model_level_error(exc):
+                if _is_permanent_model_error(exc):
+                    _MODEL_COOLDOWN_UNTIL[mdl] = now + 86400.0  # 24h skip for 404 deprecated models
                     break
-                # Otherwise try next key for this model
+                if _is_model_level_error(exc):
+                    _MODEL_COOLDOWN_UNTIL[mdl] = now + 300.0  # 5m cooldown for 503/504 overloaded models
+                    break
                 continue
 
     detail = " | ".join(errors[-5:])
     raise AIClientError(
         f"Lỗi {operation_label} (đã thử {len(models_to_try)} model × {len(keys)} Key): {detail}. "
-        "Gợi ý: Hãy thêm 1 Key dự phòng miễn phí (GitHub Models / OpenRouter / Groq) ở Sidebar để tự động thay thế khi Gemini quá tải."
+        "Gợi ý: Hãy thêm 1 Key dự phòng miễn phí (GitHub Models / OpenRouter / Groq) ở Sidebar để tự động thay thế."
     )
 
 
@@ -479,39 +623,56 @@ def _run_vision_json_smart(
 
 def test_gemini_keys(
     api_keys: str | Sequence[str],
-    model: str = "gemini-2.5-flash",
+    model: str = "auto",
 ) -> List[Dict[str, Any]]:
-    """Test each configured Gemini key individually and report status per key."""
+    """Test each configured Gemini key individually (auto-picking latest live working model when `model='auto'`)."""
     keys = normalize_key_list(api_keys)
     if not keys:
         return []
 
     from google import genai
+    from google.genai import types
+
+    live_v, _ = _discover_live_gemini_models_cached(keys)
+    chain = _build_model_chain(model, GEMINI_VISION_FALLBACK_ORDER, live_models=live_v, kind="vision")
 
     results: List[Dict[str, Any]] = []
     for idx, key in enumerate(keys, start=1):
-        try:
-            client = genai.Client(api_key=key)
-            resp = client.models.generate_content(
-                model=model,
-                contents="Reply with exact word: OK",
-            )
-            txt = (getattr(resp, "text", None) or "").strip()
+        last_err = ""
+        ok_mdl = ""
+        ok_txt = ""
+        for mdl in chain[:4]:
+            try:
+                client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=15000))
+                resp = client.models.generate_content(
+                    model=mdl,
+                    contents="Reply with exact word: OK",
+                )
+                ok_mdl = mdl
+                ok_txt = (getattr(resp, "text", None) or "").strip()
+                _LAST_GOOD_GEMINI_MODEL["vision"] = mdl
+                break
+            except Exception as exc:
+                last_err = f"{mdl}: {_summarize_short_error(exc)}"
+                if _is_model_level_error(exc):
+                    continue
+                break
+        if ok_mdl:
             results.append(
                 {
                     "index": idx,
                     "masked": mask_api_key(key),
                     "ok": True,
-                    "detail": f"Kết nối thành công ({model}) → {txt[:24] or 'OK'}",
+                    "detail": f"Kết nối thành công (`{ok_mdl}`) → {ok_txt[:24] or 'OK'}",
                 }
             )
-        except Exception as exc:
+        else:
             results.append(
                 {
                     "index": idx,
                     "masked": mask_api_key(key),
                     "ok": False,
-                    "detail": _summarize_short_error(exc),
+                    "detail": last_err or "Không kết nối được",
                 }
             )
     return results
@@ -564,9 +725,11 @@ def list_available_gemini_models(api_keys: str | Sequence[str]) -> Tuple[List[st
         return sorted(set(vision_models), reverse=True), sorted(set(image_models), reverse=True)
 
     (v_list, i_list), _ = _run_gemini_with_fallback(
-        api_keys, _invoke, primary_model="list", fallback_models=(), operation_label="List Gemini Models"
+        api_keys, _invoke, primary_model="list", fallback_models=(), operation_label="List Gemini Models", kind="meta"
     )
-    return v_list, i_list
+    v_clean = sorted([m for m in v_list if not _is_deprecated_legacy_gemini(m)], key=_rank_vision_model, reverse=True)
+    i_clean = sorted([m for m in i_list if not _is_deprecated_legacy_gemini(m)], key=_rank_image_model, reverse=True)
+    return v_clean or v_list, i_clean or i_list
 
 
 def _compute_context_crop(
@@ -1205,6 +1368,8 @@ def execute_visual_command_gemini(
         primary_model=model,
         fallback_models=GEMINI_IMAGE_FALLBACK_ORDER,
         operation_label="Gemini Visual Command",
+        kind="image",
+        timeout_ms=65000,
     )
 
     out_img: Optional[Image.Image] = None
@@ -1290,6 +1455,8 @@ def inpaint_with_gemini(
         primary_model=model,
         fallback_models=GEMINI_IMAGE_FALLBACK_ORDER,
         operation_label="Gemini Inpainting",
+        kind="image",
+        timeout_ms=65000,
     )
 
     out_img: Optional[Image.Image] = None

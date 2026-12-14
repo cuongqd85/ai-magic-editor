@@ -46,11 +46,11 @@ GROQ_VISION_MODELS: List[str] = [
 ]
 
 DEFAULT_CONFIG: Dict[str, Any] = {
-    # 1. Gemini
+    # 1. Gemini ("auto" = tự động quét & ưu tiên model mới nhất còn hỗ trợ từ API)
     "gemini_api_keys": [],
     "gemini_api_key": "",
-    "gemini_vision_model": "gemini-2.5-flash",
-    "gemini_image_model": "gemini-2.5-flash-image",
+    "gemini_vision_model": "auto",
+    "gemini_image_model": "auto",
     # 2. GitHub Models (Free GPT-4o / GPT-4.1 / Llama-4)
     "github_models_key": "",
     "github_models_model": "openai/gpt-4o",
