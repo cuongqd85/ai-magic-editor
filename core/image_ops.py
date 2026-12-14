@@ -1547,3 +1547,114 @@ def composite_overlay(
     paste_x = int(round(center_x - ov.width / 2.0))
     paste_y = int(round(center_y - ov.height / 2.0))
     return _safe_composite_layer(base, ov, paste_x, paste_y, blend_mode=blend_mode)
+
+
+def scan_text_regions_cv(
+    img: Image.Image,
+    roi_box: Optional[Tuple[int, int, int, int]] = None,
+    default_font: str = "Times New Roman (Serif)",
+    max_regions: int = 50,
+) -> List[Dict[str, Any]]:
+    """Fast zero-token Computer Vision text-region scanner for PNG/JPG or scanned PDFs.
+    Detects selectable text lines/phrases inside `roi_box` (or full page) while filtering out
+    table borders, and enriches each region with CV-measured ink color, bg color, baseline & size.
+    """
+    rgb = img.convert("RGB")
+    full_w, full_h = rgb.size
+    if roi_box is not None:
+        rx1 = max(0, min(full_w - 4, int(roi_box[0])))
+        ry1 = max(0, min(full_h - 4, int(roi_box[1])))
+        rx2 = max(rx1 + 4, min(full_w, int(roi_box[2])))
+        ry2 = max(ry1 + 4, min(full_h, int(roi_box[3])))
+    else:
+        rx1, ry1, rx2, ry2 = 0, 0, full_w, full_h
+
+    crop = rgb.crop((rx1, ry1, rx2, ry2))
+    cw, ch = crop.size
+    arr = np.asarray(crop)
+    gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
+
+    # Adaptive threshold picks up dark text on light paper robustly even with shadows
+    blk = max(15, (min(cw, ch) // 24) | 1)
+    blk = min(51, blk)
+    bin_inv = cv2.adaptiveThreshold(
+        gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, blk, 12
+    )
+
+    # Suppress long horizontal and vertical table borders so text inside cells stays separate!
+    h_len = max(35, int(cw * 0.14))
+    v_len = max(35, int(ch * 0.14))
+    h_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (h_len, 1))
+    v_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, v_len))
+    h_lines = cv2.morphologyEx(bin_inv, cv2.MORPH_OPEN, h_kernel)
+    v_lines = cv2.morphologyEx(bin_inv, cv2.MORPH_OPEN, v_kernel)
+    lines_mask = cv2.dilate(cv2.bitwise_or(h_lines, v_lines), np.ones((3, 3), np.uint8), iterations=1)
+    text_only = cv2.bitwise_and(bin_inv, cv2.bitwise_not(lines_mask))
+
+    # Merge characters horizontally into phrase/line regions
+    kx = max(10, min(36, int(round(cw * 0.018))))
+    ky = max(2, min(7, int(round(ch * 0.004))))
+    merge_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (kx, ky))
+    merged = cv2.dilate(text_only, merge_kernel, iterations=1)
+
+    num_labels, _, stats, _ = cv2.connectedComponentsWithStats(merged, connectivity=8)
+    raw_boxes: List[Tuple[int, int, int, int]] = []
+    min_h = max(9, int(ch * 0.006))
+    max_h = max(120, int(ch * 0.22))
+    min_w = max(18, int(cw * 0.015))
+
+    for idx in range(1, num_labels):
+        x, y, w_b, h_b, area = stats[idx]
+        if w_b < min_w or h_b < min_h or h_b > max_h:
+            continue
+        if w_b > cw * 0.96 and h_b > ch * 0.5:
+            continue
+        pad_x = 3
+        pad_y = 3
+        bx1 = max(0, rx1 + int(x) - pad_x)
+        by1 = max(0, ry1 + int(y) - pad_y)
+        bx2 = min(full_w, rx1 + int(x + w_b) + pad_x)
+        by2 = min(full_h, ry1 + int(y + h_b) + pad_y)
+        raw_boxes.append((bx1, by1, bx2, by2))
+
+    # Sort in reading order (top-to-bottom, left-to-right)
+    raw_boxes.sort(key=lambda b: (round(b[1] / 14), b[0]))
+    raw_boxes = raw_boxes[:max_regions]
+
+    results: List[Dict[str, Any]] = []
+    for i, box in enumerate(raw_boxes):
+        cv_meta = analyze_box_typography_cv(
+            img=rgb,
+            box=box,
+            known_text="",
+            font_name=default_font,
+        )
+        if not cv_meta.get("has_ink"):
+            continue
+        est_noise = float(cv_meta.get("est_noise", 0.0))
+        results.append(
+            {
+                "id": i,
+                "selected": False,
+                "action": "replace",
+                "box": box,
+                "ink_box": cv_meta["ink_box"],
+                "baseline_y": cv_meta["baseline_y"],
+                "old_text": f"(Vùng #{i + 1})",
+                "text": "",
+                "font_name": default_font,
+                "font_size_px": int(cv_meta["font_size_px"]),
+                "bold": False,
+                "italic": False,
+                "text_color_hex": cv_meta["text_color_hex"],
+                "bg_color_hex": cv_meta["bg_color_hex"],
+                "align": cv_meta["alignment"],
+                "bg_mode": "stroke_inpaint",
+                "ink_blend": "multiply" if est_noise >= 1.5 else "normal",
+                "realism_blur": float(cv_meta["est_blur"]),
+                "realism_grain": est_noise,
+                "source": "cv_scan",
+            }
+        )
+    return results
+

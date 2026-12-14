@@ -8,6 +8,7 @@ import io
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
+import pandas as pd
 import streamlit as st
 from PIL import Image, ImageDraw
 
@@ -15,12 +16,16 @@ from core.ai_client import (
     AIClientError,
     analyze_text_region_gemini,
     execute_visual_command_gemini,
+    inpaint_with_cloudflare,
     inpaint_with_gemini,
     inpaint_with_replicate,
     list_available_gemini_models,
     plan_command_on_image_gemini,
     plan_command_on_pdf_lines_gemini,
+    plan_image_placement_ai,
     remove_bg_with_replicate,
+    scan_regions_on_image_ai,
+    test_backup_vision_key,
     test_gemini_keys,
 )
 from core.assets_store import delete_asset, list_saved_assets, load_asset, save_asset
@@ -32,6 +37,7 @@ from core.command_engine import (
     resolve_pdf_command_operations,
 )
 from core.config_store import (
+    BACKUP_VISION_PRESETS,
     clear_keys,
     is_cloud_environment,
     load_config_with_sources,
@@ -68,8 +74,10 @@ from core.image_ops import (
     render_shapes_on_image,
     rgb_to_hex,
     sample_color_at_point,
+    scan_text_regions_cv,
     trim_transparent_borders,
 )
+from core.paste_widget import render_clipboard_image_paste
 
 # ---------------------------------------------------------------------------
 # Page Config & Wide Pro Studio Styling
@@ -196,7 +204,7 @@ def _init_state() -> None:
         "picking_focus": False,
         "show_compare": False,
         "compare_split": 50,
-        # Mode 0: PDFSimpli-style Command AI & Find/Replace
+        # Mode 0: PDFSimpli-style Command AI, Region Scan & Smart Image Placement
         "cmd_input_text": "",
         "cmd_plan_summary": "",
         "cmd_plan_ops": [],
@@ -205,6 +213,26 @@ def _init_state() -> None:
         "cmd_visual_prompt": "",
         "cmd_visual_preview": None,
         "cmd_split_pct": 50,
+        "cmd_last_provider_note": "",
+        "cmd_draw_roi": False,
+        "cmd_roi_box": None,
+        "cmd_scanned_regions": [],
+        "cmd_scan_rev": 0,
+        "cmd_attach_id": None,
+        "cmd_attach_orig": None,
+        "cmd_attach_cutout": None,
+        "cmd_attach_rmbg": True,
+        "cmd_placements": [],
+        "cmd_placement_idx": 0,
+        "cmd_place_summary": "",
+        "cmd_place_blend": "multiply",
+        "cmd_place_clean": False,
+        "cmd_place_cx": 200,
+        "cmd_place_cy": 200,
+        "cmd_place_w": 200,
+        "cmd_place_rot": 0.0,
+        "cmd_place_op": 95,
+        "cmd_place_rev": 0,
         # Mode 1: Multi-box Batch Text Edit
         "batch_boxes": {},
         "batch_raw_rects": [],
@@ -292,6 +320,10 @@ def commit_edit(new_img: Image.Image, keep_boxes: bool = False) -> None:
         st.session_state.batch_raw_rects = []
         st.session_state.cmd_plan_ops = []
         st.session_state.cmd_plan_summary = ""
+        st.session_state.cmd_placements = []
+        st.session_state.cmd_place_summary = ""
+        st.session_state.cmd_scanned_regions = []
+        st.session_state.cmd_roi_box = None
 
 
 def undo_edit() -> None:
@@ -599,7 +631,7 @@ on_cloud = is_cloud_environment()
 with st.sidebar:
     st.markdown("## ✨ AI MAGIC EDITOR")
     env_label = "☁️ Cloud (Streamlit)" if on_cloud else "💻 Local (Windows)"
-    st.caption(f"Pro Studio v2.0 • {env_label}")
+    st.caption(f"Pro Studio v2.1 • {env_label}")
 
     active_gemini_keys = normalize_key_list(cfg.get("gemini_api_keys") or cfg.get("gemini_api_key"))
     with st.expander("🔑 Token AI / API Key", expanded=not bool(active_gemini_keys or cfg.get("replicate_api_key"))):
@@ -652,16 +684,21 @@ with st.sidebar:
 
         base_vision_models = [
             "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
             "gemini-2.5-pro",
             "gemini-3.5-flash",
             "gemini-3.5-flash-lite",
-            "gemini-3.1-flash-lite",
         ]
         gemini_vision_models = list(dict.fromkeys(st.session_state.discovered_vision_models + base_vision_models))
         cur_gv = cfg.get("gemini_vision_model", "gemini-2.5-flash")
         if cur_gv not in gemini_vision_models:
             gemini_vision_models.insert(0, cur_gv)
-        gv_model = st.selectbox("Gemini Nhận diện & Ra lệnh", gemini_vision_models, index=gemini_vision_models.index(cur_gv))
+        gv_model = st.selectbox(
+            "Gemini Nhận diện & Ra lệnh",
+            gemini_vision_models,
+            index=gemini_vision_models.index(cur_gv),
+            help="Tự động chuyển sang model Gemini khác nếu model đang chọn bị quá tải 503 hoặc hết quota 429.",
+        )
         gv_custom = st.text_input("Hoặc nhập tên Model Vision tùy chỉnh", value="", placeholder="Để trống nếu dùng mục trên")
         eff_gv_model = gv_custom.strip() or gv_model
 
@@ -699,16 +736,19 @@ with st.sidebar:
             else:
                 eff_keys = []
             eff_replicate = replicate_key_in.strip() or (cfg.get("replicate_api_key", "") if rep_src == "secrets" else "")
-            new_cfg = {
-                "gemini_api_keys": eff_keys,
-                "gemini_api_key": eff_keys[0] if eff_keys else "",
-                "replicate_api_key": eff_replicate,
-                "gemini_vision_model": eff_gv_model,
-                "gemini_image_model": eff_gi_model,
-                "replicate_inpaint_model": rep_inpaint_model.strip() or "allenhooo/lama",
-                "replicate_rembg_model": rep_rembg_model.strip() or "lucataco/remove-bg",
-                "pdf_dpi": st.session_state.pdf_dpi,
-            }
+            new_cfg = dict(cfg)
+            new_cfg.update(
+                {
+                    "gemini_api_keys": eff_keys,
+                    "gemini_api_key": eff_keys[0] if eff_keys else "",
+                    "replicate_api_key": eff_replicate,
+                    "gemini_vision_model": eff_gv_model,
+                    "gemini_image_model": eff_gi_model,
+                    "replicate_inpaint_model": rep_inpaint_model.strip() or "allenhooo/lama",
+                    "replicate_rembg_model": rep_rembg_model.strip() or "lucataco/remove-bg",
+                    "pdf_dpi": st.session_state.pdf_dpi,
+                }
+            )
             st.session_state.config = new_cfg
             cfg = new_cfg
             active_gemini_keys = eff_keys
@@ -744,6 +784,105 @@ with st.sidebar:
                             st.success(f"Key {res['index']} (`{res['masked']}`): {res['detail']}")
                         else:
                             st.error(f"Key {res['index']} (`{res['masked']}`): {res['detail']}")
+
+    # --- 1b. Free Backup Vision AI (GitHub Models / OpenRouter / Groq) + Cloudflare Inpainting ---
+    bk_src = key_sources.get("backup_vision_api_key", "none")
+    cf_src = key_sources.get("cloudflare_api_token", "none")
+    with st.expander("🛡️ AI Dự phòng Miễn phí (GitHub / OpenRouter / Groq / Cloudflare)", expanded=False):
+        st.caption(
+            "Tự động chạy thay thế ngay khi Gemini bị quá tải **503** hoặc hết quota **429** "
+            "(hoặc chọn làm AI chính)."
+        )
+        preset_names = list(BACKUP_VISION_PRESETS.keys())
+        cur_preset = cfg.get("backup_vision_preset", preset_names[0])
+        if cur_preset not in preset_names:
+            cur_preset = preset_names[0]
+        sel_preset = st.selectbox("Nhà cung cấp Vision dự phòng", preset_names, index=preset_names.index(cur_preset))
+        preset_info = BACKUP_VISION_PRESETS[sel_preset]
+        st.caption(f"💡 {preset_info['help']}")
+
+        if bk_src == "secrets":
+            st.caption("☁️ **Backup Vision Key:** Đang lấy từ `st.secrets`.")
+        bk_key_in = st.text_input(
+            "API Key dự phòng",
+            value="" if bk_src == "secrets" else cfg.get("backup_vision_api_key", ""),
+            type="password",
+            placeholder="Đang dùng từ Secrets" if bk_src == "secrets" else preset_info["placeholder"],
+        )
+        preset_changed = sel_preset != cur_preset
+        bk_url_in = st.text_input(
+            "Base URL",
+            value=preset_info["base_url"] if preset_changed else cfg.get("backup_vision_base_url", preset_info["base_url"]),
+        )
+        bk_model_in = st.text_input(
+            "Tên Model Vision",
+            value=preset_info["default_model"] if preset_changed else cfg.get("backup_vision_model", preset_info["default_model"]),
+        )
+        mode_labels = {
+            "auto": "Tự động (Gemini → Dự phòng khi 503/429)",
+            "backup_first": "Ưu tiên Dự phòng trước (GitHub/OpenRouter/Groq)",
+            "gemini_only": "Chỉ dùng Gemini",
+        }
+        mode_keys = list(mode_labels.keys())
+        cur_vmode = cfg.get("vision_provider_mode", "auto")
+        if cur_vmode not in mode_keys:
+            cur_vmode = "auto"
+        sel_vmode = st.selectbox(
+            "Thứ tự ưu tiên AI Vision",
+            mode_keys,
+            index=mode_keys.index(cur_vmode),
+            format_func=lambda k: mode_labels[k],
+        )
+
+        st.markdown("**Cloudflare Workers AI (Xóa vật thể Free 10k/ngày)**")
+        cf_acc_in = st.text_input(
+            "Cloudflare Account ID",
+            value=cfg.get("cloudflare_account_id", ""),
+            placeholder="32 ký tự hex trên dashboard Cloudflare",
+        )
+        cf_tok_in = st.text_input(
+            "Cloudflare API Token",
+            value="" if cf_src == "secrets" else cfg.get("cloudflare_api_token", ""),
+            type="password",
+            placeholder="Đang dùng từ Secrets" if cf_src == "secrets" else "Token Workers AI...",
+        )
+
+        bc1, bc2 = st.columns(2)
+        if bc1.button("💾 Lưu AI Dự phòng", width="stretch", type="primary"):
+            eff_bk_key = bk_key_in.strip() or (cfg.get("backup_vision_api_key", "") if bk_src == "secrets" else "")
+            eff_cf_tok = cf_tok_in.strip() or (cfg.get("cloudflare_api_token", "") if cf_src == "secrets" else "")
+            upd_cfg = dict(cfg)
+            upd_cfg.update(
+                {
+                    "vision_provider_mode": sel_vmode,
+                    "backup_vision_preset": sel_preset,
+                    "backup_vision_api_key": eff_bk_key,
+                    "backup_vision_base_url": bk_url_in.strip() or preset_info["base_url"],
+                    "backup_vision_model": bk_model_in.strip() or preset_info["default_model"],
+                    "cloudflare_account_id": cf_acc_in.strip(),
+                    "cloudflare_api_token": eff_cf_tok,
+                }
+            )
+            st.session_state.config = upd_cfg
+            cfg = upd_cfg
+            if bk_key_in.strip():
+                st.session_state.key_sources["backup_vision_api_key"] = "session" if on_cloud else "local"
+            if cf_tok_in.strip():
+                st.session_state.key_sources["cloudflare_api_token"] = "session" if on_cloud else "local"
+            if on_cloud:
+                st.success("Đã áp dụng cấu hình AI Dự phòng cho phiên này!")
+            else:
+                _, m_bk = save_config(upd_cfg)
+                st.success(m_bk)
+
+        if bc2.button("🧪 Test Key dự phòng", width="stretch"):
+            test_k = bk_key_in.strip() or cfg.get("backup_vision_api_key", "")
+            with st.spinner(f"Đang kiểm tra `{bk_model_in}`..."):
+                ok_bk, det_bk = test_backup_vision_key(test_k, bk_url_in, bk_model_in)
+                if ok_bk:
+                    st.success(det_bk)
+                else:
+                    st.error(det_bk)
 
     st.divider()
 
@@ -896,24 +1035,32 @@ with st.sidebar:
 # ---------------------------------------------------------------------------
 gemini_keys_active = normalize_key_list(cfg.get("gemini_api_keys") or cfg.get("gemini_api_key"))
 gemini_ok = bool(gemini_keys_active)
+backup_vision_ok = bool(str(cfg.get("backup_vision_api_key", "")).strip())
+cloudflare_ok = bool(str(cfg.get("cloudflare_account_id", "")).strip() and str(cfg.get("cloudflare_api_token", "")).strip())
 replicate_ok = bool(cfg.get("replicate_api_key"))
 gemini_badge_text = (
-    f"✅ Gemini API ({len(gemini_keys_active)} Keys)"
+    f"✅ Gemini API ({len(gemini_keys_active)} Keys • Auto-Fallback)"
     if len(gemini_keys_active) > 1
     else ("✅ Gemini API sẵn sàng" if gemini_ok else "⚠️ Chưa nhập Gemini Key")
 )
+backup_badge_html = (
+    f'<span class="status-pill pill-ok">🛡️ Dự phòng: {str(cfg.get("backup_vision_model", ""))[:22]}</span>'
+    if backup_vision_ok
+    else ""
+)
 badges_html = (
     f'<span class="status-pill {"pill-ok" if gemini_ok else "pill-warn"}">{gemini_badge_text}</span>'
-    f'<span class="status-pill {"pill-ok" if replicate_ok else "pill-info"}">'
-    f'{"✅ Replicate API sẵn sàng" if replicate_ok else "ℹ️ Replicate (tùy chọn)"}</span>'
+    f"{backup_badge_html}"
+    f'<span class="status-pill {"pill-ok" if (replicate_ok or cloudflare_ok) else "pill-info"}">'
+    f'{"✅ Cloudflare Inpaint" if cloudflare_ok else ("✅ Replicate API" if replicate_ok else "ℹ️ Inpaint Dự phòng")}</span>'
 )
 
 st.markdown(
     f"""
     <div class="hero-banner">
         <div>
-            <p class="hero-title">✨ AI MAGIC EDITOR — PRO STUDIO v2.0</p>
-            <p class="hero-sub">Ra lệnh AI kiểu PDFSimpli • Đọc chuẩn Font/Màu/Baseline PDF &amp; CV Pixel • Xóa nét chữ giữ vân giấy • AI Inpainting • Ghép Con dấu/Chữ ký</p>
+            <p class="hero-title">✨ AI MAGIC EDITOR — PRO STUDIO v2.1</p>
+            <p class="hero-sub">Ra lệnh AI + Dán ảnh ghép đề xuất • Quét vùng chọn sửa • Đa-Model &amp; AI Dự phòng Free • Chuẩn Font/Màu/Baseline</p>
         </div>
         <div>{badges_html}</div>
     </div>
@@ -1160,66 +1307,311 @@ def _get_canvas_geometry_and_bg() -> Tuple[int, int, str]:
 
 
 # ===========================================================================
-# MODE 0: 🤖 RA LỆNH AI (PDFSIMPLI-STYLE NATURAL COMMAND + CLICK-TO-EDIT)
+# MODE 0: 🤖 RA LỆNH AI (PDFSIMPLI COMMAND + QUÉT VÙNG + DÁN/GHÉP ẢNH ĐỀ XUẤT)
 # ===========================================================================
 if selected_mode == "🤖 Ra lệnh AI (PDFSimpli)":
-    cmd_left, cmd_right = st.columns([1.45, 1.15], gap="medium")
+    def _set_cmd_attachment(raw_bytes: bytes, source_id: str) -> None:
+        im_rgba = Image.open(io.BytesIO(raw_bytes)).convert("RGBA")
+        st.session_state.cmd_attach_id = source_id
+        st.session_state.cmd_attach_orig = im_rgba
+        st.session_state.cmd_attach_cutout = None
+        st.session_state.cmd_placements = []
+        st.session_state.cmd_place_summary = ""
+
+    def _get_effective_cmd_overlay() -> Optional[Image.Image]:
+        orig_att = st.session_state.cmd_attach_orig
+        if orig_att is None:
+            return None
+        if not st.session_state.cmd_attach_rmbg:
+            return orig_att
+        if st.session_state.cmd_attach_cutout is None:
+            cut = remove_background_smart(orig_att, mode="auto_light", sensitivity=34, feather=1)
+            st.session_state.cmd_attach_cutout = trim_transparent_borders(cut)
+        return st.session_state.cmd_attach_cutout
+
+    def _apply_selected_placement(pl: Dict[str, Any]) -> None:
+        st.session_state.cmd_place_cx = int(pl["center_x"])
+        st.session_state.cmd_place_cy = int(pl["center_y"])
+        st.session_state.cmd_place_w = int(pl["target_width"])
+        st.session_state.cmd_place_rot = float(pl.get("rotation_deg", 0.0))
+        st.session_state.cmd_place_op = int(pl.get("opacity_pct", 95))
+        st.session_state.cmd_place_rev = int(st.session_state.get("cmd_place_rev", 0)) + 1
+
+    def _format_provider_note(meta: Optional[Dict[str, Any]]) -> str:
+        if not meta:
+            return ""
+        prov = meta.get("provider", "gemini")
+        mdl = meta.get("used_model", "")
+        if prov == "backup_openai_compat":
+            return f"🛡️ Đã tự động dùng AI Dự phòng `{mdl}`"
+        if meta.get("model_fallback_triggered"):
+            return f"⚡ Gemini tự động chuyển sang model `{mdl}` (tránh quá tải 503/429)"
+        if meta.get("fallback_triggered"):
+            return f"⚡ Đã tự động dùng Gemini Key #{meta.get('used_key_index')} (`{mdl}`)"
+        return f"✅ Xử lý bởi `{mdl}`"
+
+    cmd_left, cmd_right = st.columns([1.42, 1.18], gap="medium")
     cmd_preview_img: Optional[Image.Image] = None
 
+    # Optional interactive ROI selector on top of Left column (for scanning or guiding image placement!)
+    with cmd_left:
+        roi_tb1, roi_tb2 = st.columns([1.6, 1.0])
+        st.session_state.cmd_draw_roi = roi_tb1.toggle(
+            "🔲 Bật khung khoanh vùng (Quét vùng cụ thể / Gợi ý chỗ ghép ảnh)",
+            value=bool(st.session_state.cmd_draw_roi),
+            help="Bật để kéo khung chữ nhật khoanh 1 khu vực cụ thể trên trang rồi quét chọn chữ cần sửa hoặc gợi ý vùng ghép ảnh.",
+        )
+        if st.session_state.cmd_roi_box is not None:
+            if roi_tb2.button("❌ Bỏ vùng đã khoanh", width="stretch"):
+                st.session_state.cmd_roi_box = None
+                st.session_state.canvas_version += 1
+                st.rerun()
+
+        if st.session_state.cmd_draw_roi:
+            rc_w, rc_h, rc_bg = _get_canvas_geometry_and_bg()
+            roi_canvas = render_canvas(
+                fill_color="rgba(16, 185, 129, 0.16)",
+                stroke_width=3,
+                stroke_color="#10B981",
+                background_image=rc_bg,
+                update_streamlit=True,
+                height=rc_h,
+                width=rc_w,
+                max_display_height=680,
+                drawing_mode="rect",
+                return_image_data=False,
+                display_toolbar=True,
+                key=f"canvas_cmd_roi_{st.session_state.canvas_version}_{st.session_state.current_page}_{focus_box}",
+            )
+            picked_roi = extract_latest_rect(
+                roi_canvas.json_data,
+                rc_w,
+                rc_h,
+                view_w,
+                view_h,
+                viewport_offset=viewport_offset,
+                full_size=(img_w, img_h),
+            )
+            if picked_roi is not None:
+                st.session_state.cmd_roi_box = picked_roi
+            if st.session_state.cmd_roi_box is not None:
+                rx1, ry1, rx2, ry2 = st.session_state.cmd_roi_box
+                st.caption(f"🎯 Đã khoanh vùng mục tiêu: X={rx1}..{rx2}, Y={ry1}..{ry2} ({rx2 - rx1}×{ry2 - ry1} px)")
+            else:
+                st.caption("👈 Kéo chuột vẽ 1 khung xanh trên ảnh để chọn vùng muốn quét hoặc muốn ghép ảnh.")
+
+    active_cmd_roi: Optional[Tuple[int, int, int, int]] = st.session_state.cmd_roi_box or focus_box
+
     with cmd_right:
-        st.markdown("#### 🤖 Ra lệnh chỉnh sửa trực tiếp (không cần khoanh khung)")
+        st.markdown("#### 🤖 Ra lệnh AI • Quét vùng chọn sửa • Dán ảnh để ghép")
+        if st.session_state.cmd_last_provider_note:
+            st.caption(st.session_state.cmd_last_provider_note)
+
         if has_pdf_text_layer:
             st.success(
-                f"🎯 **PDF có lớp chữ gốc ({len(pdf_lines_current)} dòng):** AI sẽ tự gắn vào đúng dòng PDF — "
-                "giữ nguyên **100% Font, Cỡ chữ (px), Mã màu RGB & Đường chân chữ (Baseline)**!"
+                f"🎯 **PDF có lớp chữ gốc ({len(pdf_lines_current)} dòng):** Khớp **100% Font, Cỡ chữ, Màu RGB & Baseline**!"
             )
         else:
             st.info(
-                "🔍 **Chế độ Ảnh / PDF Scan:** AI tự tìm vị trí chữ cần sửa, sau đó bộ đo CV tự trích **Màu mực thật, Màu nền thật, Cỡ chữ & Baseline** từ pixel."
+                "🔍 **Chế độ Ảnh / Scan:** AI tự động fallback đa-model & AI dự phòng + CV đo chuẩn **Màu mực thật, Cỡ chữ & Baseline**."
             )
 
-        # Quick command suggestion pills
-        st.caption("💡 Gợi ý lệnh mẫu (bấm để điền nhanh):")
-        sp1, sp2, sp3 = st.columns(3)
-        if sp1.button("📅 Đổi ngày tháng", width="stretch"):
-            st.session_state.cmd_input_text = "Đổi ngày tháng trên tài liệu thành ngày 14/12/2026"
+        # Quick command pills
+        st.caption("💡 Lệnh mẫu nhanh:")
+        sp1, sp2, sp3, sp4 = st.columns(4)
+        if sp1.button("📅 Đổi ngày", width="stretch"):
+            st.session_state.cmd_input_text = "Đổi ngày tháng trên tài liệu thành ngày 15/12/2026"
             st.rerun()
-        if sp2.button("✍️ Sửa lỗi chính tả", width="stretch"):
+        if sp2.button("✍️ Sửa chính tả", width="stretch"):
             st.session_state.cmd_input_text = "Kiểm tra và sửa toàn bộ lỗi chính tả tiếng Việt trên trang này, giữ nguyên định dạng."
             st.rerun()
-        if sp3.button("🧹 Xóa dấu / làm sạch", width="stretch"):
-            st.session_state.cmd_input_text = "Xóa con dấu và làm sạch các vết bẩn mờ trên giấy, giữ nguyên toàn bộ chữ và đường kẻ bảng."
+        if sp3.button("📌 Đóng dấu/ký", width="stretch"):
+            st.session_state.cmd_input_text = "Đóng con dấu / chữ ký đã đính kèm vào đúng vị trí ký tên ở góc dưới bên phải, tự tách nền và hòa trộn mực thật."
+            st.rerun()
+        if sp4.button("🧹 Làm sạch nền", width="stretch"):
+            st.session_state.cmd_input_text = "Xóa con dấu cũ và làm sạch các vết bẩn mờ trên giấy, giữ nguyên toàn bộ chữ và đường kẻ bảng."
             st.rerun()
 
         user_cmd = st.text_area(
-            "Nhập lệnh chỉnh sửa của bạn",
+            "Nhập lệnh chỉnh sửa (hỗ trợ cả sửa chữ lẫn yêu cầu ghép ảnh đã dán bên dưới)",
             value=st.session_state.cmd_input_text,
-            height=96,
+            height=88,
             placeholder=(
                 "Ví dụ:\n"
-                "- Đổi 'Nguyễn Văn A' thành 'Trần Văn B' và đổi ngày 05/12/2026 thành 14/12/2026\n"
-                "- Đổi số tiền 15.000.000 thành 18.500.000\n"
-                "- Xóa dòng ghi chú ở góc dưới bên phải"
+                "- Đổi 'Nguyễn Văn A' thành 'Trần Văn B', đổi ngày 05/12/2026 thành 15/12/2026\n"
+                "- Dán ảnh con dấu bên dưới rồi gõ: 'Đóng con dấu này lên góc dưới phải chỗ Giám đốc ký tên'\n"
+                "- Hoặc gộp cả hai: 'Đổi tổng tiền thành 18.500.000 và chèn chữ ký này vào cuối trang'"
             ),
         )
         st.session_state.cmd_input_text = user_cmd
 
-        btn_c1, btn_c2 = st.columns([1.3, 1.0])
-        run_cmd_btn = btn_c1.button(
-            "✨ Thực thi Lệnh AI (Chuẩn Font & Màu)",
-            type="primary",
-            width="stretch",
-            disabled=not bool(user_cmd.strip()),
-        )
-        run_vis_btn = btn_c2.button(
-            "🎨 Chỉnh Ảnh trực tiếp (Dấu / Nền)",
-            width="stretch",
-            disabled=not bool(user_cmd.strip()),
-            help="Dùng Gemini Image Edit cho lệnh xóa con dấu, xóa watermark, làm trắng giấy scan...",
-        )
+        # --- Inline Image Attachment / Ctrl+V Clipboard Paste inside Command Box ---
+        with st.container(border=True):
+            st.markdown("**📎 Dán / Đính kèm ảnh vào khung lệnh để AI đề xuất vị trí ghép**")
+            pasted_bytes = render_clipboard_image_paste(key=f"cmd_clip_paste_{st.session_state.current_page}")
+            if pasted_bytes:
+                p_id = f"clip_{hashlib.md5(pasted_bytes).hexdigest()[:12]}"
+                if st.session_state.cmd_attach_id != p_id:
+                    _set_cmd_attachment(pasted_bytes, p_id)
+                    st.rerun()
 
+            at1, at2 = st.columns([1.3, 1.0])
+            cmd_up = at1.file_uploader(
+                "Hoặc chọn file ảnh (Con dấu, Chữ ký, Logo, Ảnh thẻ)",
+                type=["png", "jpg", "jpeg", "webp"],
+                key="cmd_attach_uploader",
+                label_visibility="collapsed",
+            )
+            if cmd_up is not None:
+                ub = cmd_up.getvalue()
+                u_id = f"up_{cmd_up.name}_{hashlib.md5(ub).hexdigest()[:10]}"
+                if st.session_state.cmd_attach_id != u_id:
+                    _set_cmd_attachment(ub, u_id)
+                    st.rerun()
+
+            saved_cmd_assets = list_saved_assets()
+            if saved_cmd_assets:
+                pick_lib = at2.selectbox(
+                    "Hoặc chọn mẫu đã lưu",
+                    ["— Thư viện mẫu —"] + saved_cmd_assets,
+                    key="cmd_lib_pick",
+                    label_visibility="collapsed",
+                )
+                if pick_lib != "— Thư viện mẫu —":
+                    lib_id = f"lib_{pick_lib}"
+                    if st.session_state.cmd_attach_id != lib_id:
+                        loaded_a = load_asset(pick_lib)
+                        if loaded_a is not None:
+                            st.session_state.cmd_attach_id = lib_id
+                            st.session_state.cmd_attach_orig = loaded_a
+                            st.session_state.cmd_attach_cutout = loaded_a
+                            st.session_state.cmd_attach_rmbg = False
+                            st.session_state.cmd_placements = []
+                            st.rerun()
+            else:
+                at2.caption("💡 Lưu mẫu ở mục Ghép ảnh để chọn nhanh 1 click.")
+
+            if st.session_state.cmd_attach_orig is not None:
+                pv_c1, pv_c2 = st.columns([0.85, 1.45])
+                eff_ov = _get_effective_cmd_overlay()
+                if eff_ov is not None:
+                    pv_c1.image(_make_checkerboard_preview(eff_ov, max_side=140), width=120)
+                with pv_c2:
+                    new_rmbg = st.checkbox(
+                        "🪄 Tự tách nền giấy/trắng",
+                        value=bool(st.session_state.cmd_attach_rmbg),
+                        key="cmd_att_rmbg_chk",
+                    )
+                    if new_rmbg != st.session_state.cmd_attach_rmbg:
+                        st.session_state.cmd_attach_rmbg = new_rmbg
+                        st.session_state.cmd_attach_cutout = None
+                        st.rerun()
+                    if st.button("❌ Gỡ ảnh đính kèm", width="stretch"):
+                        st.session_state.cmd_attach_id = None
+                        st.session_state.cmd_attach_orig = None
+                        st.session_state.cmd_attach_cutout = None
+                        st.session_state.cmd_placements = []
+                        st.session_state.cmd_place_summary = ""
+                        st.rerun()
+
+        # --- Primary Command Execution Buttons ---
+        has_attach = st.session_state.cmd_attach_orig is not None
+        if has_attach:
+            btn_c1, btn_c2 = st.columns([1.45, 1.0])
+            run_place_btn = btn_c1.button(
+                "📌 AI Đề xuất vị trí ghép ảnh (+ chạy lệnh)",
+                type="primary",
+                width="stretch",
+            )
+            run_cmd_btn = btn_c2.button(
+                "✨ Chỉ sửa chữ theo lệnh",
+                width="stretch",
+                disabled=not bool(user_cmd.strip()),
+            )
+            run_vis_btn = False
+        else:
+            run_place_btn = False
+            btn_c1, btn_c2 = st.columns([1.35, 1.0])
+            run_cmd_btn = btn_c1.button(
+                "✨ Thực thi Lệnh AI (Chuẩn Font & Màu)",
+                type="primary",
+                width="stretch",
+                disabled=not bool(user_cmd.strip()),
+            )
+            run_vis_btn = btn_c2.button(
+                "🎨 Chỉnh Ảnh trực tiếp (Dấu / Nền)",
+                width="stretch",
+                disabled=not bool(user_cmd.strip()),
+            )
+
+        # --- Handler: AI Proposed Image Placement (+ optional combined text edit!) ---
+        if run_place_btn and st.session_state.cmd_attach_orig is not None:
+            with st.spinner("🤖 AI đang phân tích tài liệu và đề xuất vị trí ghép ảnh tối ưu..."):
+                try:
+                    pl_res = plan_image_placement_ai(
+                        api_key=gemini_keys_active,
+                        base_img=active_img,
+                        overlay_img=st.session_state.cmd_attach_orig,
+                        command=user_cmd,
+                        roi_box=active_cmd_roi,
+                        model=cfg.get("gemini_vision_model", "gemini-2.5-flash"),
+                        backup_cfg=cfg,
+                    )
+                    st.session_state.cmd_last_provider_note = _format_provider_note(pl_res.get("_meta"))
+                    st.session_state.cmd_placements = pl_res["placements"]
+                    st.session_state.cmd_placement_idx = 0
+                    st.session_state.cmd_place_summary = pl_res["summary"]
+                    st.session_state.cmd_attach_rmbg = bool(pl_res["auto_remove_bg"])
+                    st.session_state.cmd_attach_cutout = None
+                    st.session_state.cmd_place_blend = pl_res["recommended_blend"]
+                    st.session_state.cmd_place_clean = bool(pl_res["clean_under"])
+                    if pl_res["placements"]:
+                        _apply_selected_placement(pl_res["placements"][0])
+
+                    # If user's command ALSO mentions changing text (e.g. "đổi", "sửa", "thay", "xóa chữ"), run text planner too!
+                    cmd_low = user_cmd.lower()
+                    if user_cmd.strip() and any(k in cmd_low for k in ("đổi", "sửa", "thành", "xóa dòng", "thay chữ", "replace")):
+                        try:
+                            if has_pdf_text_layer and st.session_state.pdf_bytes is not None:
+                                tplan = plan_command_on_pdf_lines_gemini(
+                                    api_key=gemini_keys_active,
+                                    command=user_cmd,
+                                    pdf_lines=pdf_lines_current,
+                                    page_img=active_img,
+                                    model=cfg.get("gemini_vision_model", "gemini-2.5-flash"),
+                                    backup_cfg=cfg,
+                                )
+                                t_ops = resolve_pdf_command_operations(
+                                    raw_ops=tplan["operations"],
+                                    pdf_bytes=st.session_state.pdf_bytes,
+                                    page_index=st.session_state.current_page,
+                                    dpi=st.session_state.pdf_dpi,
+                                    pdf_lines=pdf_lines_current,
+                                    page_img=active_img,
+                                )
+                            else:
+                                tplan = plan_command_on_image_gemini(
+                                    api_key=gemini_keys_active,
+                                    command=user_cmd,
+                                    full_img=active_img,
+                                    model=cfg.get("gemini_vision_model", "gemini-2.5-flash"),
+                                    roi_box=active_cmd_roi,
+                                    backup_cfg=cfg,
+                                )
+                                t_ops = tplan["operations"]
+                            if t_ops:
+                                st.session_state.cmd_plan_ops = t_ops
+                                st.session_state.cmd_plan_summary = tplan.get("summary", "")
+                                st.session_state.cmd_plan_rev += 1
+                        except Exception:
+                            pass
+                    st.rerun()
+                except AIClientError as err:
+                    st.error(str(err))
+
+        # --- Handler: Natural Language Text Command ---
         if run_cmd_btn:
-            with st.spinner("🤖 AI đang đọc tài liệu, định vị và khớp Font/Màu/Baseline..."):
+            with st.spinner("🤖 AI đang đọc tài liệu, tự động fallback model/dự phòng & khớp Font/Màu/Baseline..."):
                 try:
                     if has_pdf_text_layer and st.session_state.pdf_bytes is not None:
                         plan = plan_command_on_pdf_lines_gemini(
@@ -1228,6 +1620,7 @@ if selected_mode == "🤖 Ra lệnh AI (PDFSimpli)":
                             pdf_lines=pdf_lines_current,
                             page_img=active_img,
                             model=cfg.get("gemini_vision_model", "gemini-2.5-flash"),
+                            backup_cfg=cfg,
                         )
                         resolved_ops = resolve_pdf_command_operations(
                             raw_ops=plan["operations"],
@@ -1243,9 +1636,12 @@ if selected_mode == "🤖 Ra lệnh AI (PDFSimpli)":
                             command=user_cmd,
                             full_img=active_img,
                             model=cfg.get("gemini_vision_model", "gemini-2.5-flash"),
+                            roi_box=active_cmd_roi,
+                            backup_cfg=cfg,
                         )
                         resolved_ops = plan["operations"]
 
+                    st.session_state.cmd_last_provider_note = _format_provider_note(plan.get("_meta"))
                     st.session_state.cmd_plan_summary = plan.get("summary", "")
                     st.session_state.cmd_plan_ops = resolved_ops
                     st.session_state.cmd_plan_rev += 1
@@ -1254,18 +1650,17 @@ if selected_mode == "🤖 Ra lệnh AI (PDFSimpli)":
                     st.session_state.cmd_visual_preview = None
 
                     if not resolved_ops and plan.get("needs_visual_ai"):
-                        st.info("🎨 Lệnh này là thao tác xử lý hình ảnh/vật thể — đang tự động chuyển sang Gemini Image Edit...")
-                        vis_out, _ = execute_visual_command_gemini(
+                        vis_out, v_meta = execute_visual_command_gemini(
                             api_key=gemini_keys_active,
                             original_img=active_img,
                             instruction=plan.get("visual_prompt") or user_cmd,
                             model=cfg.get("gemini_image_model", "gemini-2.5-flash-image"),
                         )
+                        st.session_state.cmd_last_provider_note = _format_provider_note(v_meta)
                         st.session_state.cmd_visual_preview = vis_out
                     elif not resolved_ops:
                         st.warning(
-                            f"AI không tìm thấy chữ phù hợp với lệnh trên trang này. "
-                            f"Phản hồi: {plan.get('summary', '')}"
+                            f"AI không tìm thấy chữ phù hợp với lệnh trên trang này. Phản hồi: {plan.get('summary', '')}"
                         )
                     st.rerun()
                 except AIClientError as err:
@@ -1274,12 +1669,13 @@ if selected_mode == "🤖 Ra lệnh AI (PDFSimpli)":
         if run_vis_btn:
             with st.spinner("🎨 Gemini Image Edit đang xử lý trực tiếp lệnh hình ảnh..."):
                 try:
-                    vis_out, _ = execute_visual_command_gemini(
+                    vis_out, v_meta = execute_visual_command_gemini(
                         api_key=gemini_keys_active,
                         original_img=active_img,
                         instruction=user_cmd,
                         model=cfg.get("gemini_image_model", "gemini-2.5-flash-image"),
                     )
+                    st.session_state.cmd_last_provider_note = _format_provider_note(v_meta)
                     st.session_state.cmd_visual_preview = vis_out
                     st.session_state.cmd_plan_ops = []
                     st.session_state.cmd_plan_summary = f"Chỉnh ảnh trực tiếp: {user_cmd[:80]}"
@@ -1287,14 +1683,174 @@ if selected_mode == "🤖 Ra lệnh AI (PDFSimpli)":
                 except AIClientError as err:
                     st.error(str(err))
 
-        # --- Zero-Token Instant Tools for Selectable PDFs (Find & Replace + Click-to-Edit) ---
-        if has_pdf_text_layer and st.session_state.pdf_bytes is not None:
+        # --- SECTION B: 🔍 QUÉT VÙNG ĐỂ LỰA CHỌN THAY ĐỔI (SCAN & SELECT) ---
+        st.divider()
+        scanned_list: List[Dict[str, Any]] = st.session_state.cmd_scanned_regions
+        with st.expander(
+            f"🔍 Quét vùng để lựa chọn thay đổi ({len(scanned_list)} vùng đã quét)",
+            expanded=bool(scanned_list),
+        ):
+            roi_txt = "trong khung xanh đã khoanh" if active_cmd_roi is not None else "toàn trang"
+            st.caption(
+                f"Quét tự động mọi ô/dòng chữ **{roi_txt}** → tích chọn đúng những vùng muốn sửa & nhập chữ mới (không cần khoanh từng ô)."
+            )
+            sc1, sc2 = st.columns(2)
+            if has_pdf_text_layer:
+                if sc1.button(f"🎯 Quét PDF ({roi_txt} — 0 Token)", width="stretch", type="primary"):
+                    regions_pdf: List[Dict[str, Any]] = []
+                    for ln in pdf_lines_current:
+                        lb = ln["box"]
+                        if active_cmd_roi is not None:
+                            cx_l = (lb[0] + lb[2]) * 0.5
+                            cy_l = (lb[1] + lb[3]) * 0.5
+                            if not (active_cmd_roi[0] <= cx_l <= active_cmd_roi[2] and active_cmd_roi[1] <= cy_l <= active_cmd_roi[3]):
+                                continue
+                        op_item = build_direct_pdf_line_op(ln, ln["text"], active_img)
+                        op_item["id"] = len(regions_pdf)
+                        op_item["selected"] = False
+                        regions_pdf.append(op_item)
+                    st.session_state.cmd_scanned_regions = regions_pdf
+                    st.session_state.cmd_scan_rev += 1
+                    st.rerun()
+            else:
+                if sc1.button(f"🤖 AI Quét chữ ({roi_txt})", width="stretch", type="primary"):
+                    with st.spinner(f"AI đang quét các vùng chữ {roi_txt}..."):
+                        try:
+                            regs, s_meta = scan_regions_on_image_ai(
+                                api_key=gemini_keys_active,
+                                full_img=active_img,
+                                roi_box=active_cmd_roi,
+                                model=cfg.get("gemini_vision_model", "gemini-2.5-flash"),
+                                backup_cfg=cfg,
+                            )
+                            st.session_state.cmd_last_provider_note = _format_provider_note(s_meta)
+                            st.session_state.cmd_scanned_regions = regs
+                            st.session_state.cmd_scan_rev += 1
+                            st.rerun()
+                        except AIClientError as err:
+                            st.error(str(err))
+
+            if sc2.button(f"⚡ CV Quét nhanh ({roi_txt} — 0 Token)", width="stretch"):
+                regs_cv = scan_text_regions_cv(
+                    img=active_img,
+                    roi_box=active_cmd_roi,
+                    default_font=st.session_state.default_txt_font,
+                )
+                st.session_state.cmd_scanned_regions = regs_cv
+                st.session_state.cmd_scan_rev += 1
+                st.rerun()
+
+            if scanned_list:
+                df_scan = pd.DataFrame(
+                    [
+                        {
+                            "Chọn": bool(r.get("selected", False)),
+                            "#": idx + 1,
+                            "Chữ gốc": str(r.get("old_text", "")),
+                            "Chữ mới (để trống = xóa)": str(r.get("text", r.get("old_text", ""))),
+                            "Cỡ (px)": int(r.get("font_size_px", 20)),
+                            "Màu": str(r.get("text_color_hex", "#111111")),
+                        }
+                        for idx, r in enumerate(scanned_list)
+                    ]
+                )
+                edited_df = st.data_editor(
+                    df_scan,
+                    width="stretch",
+                    hide_index=True,
+                    num_rows="fixed",
+                    column_config={
+                        "Chọn": st.column_config.CheckboxColumn("Chọn", width="small"),
+                        "#": st.column_config.NumberColumn("#", disabled=True, width="small"),
+                        "Chữ gốc": st.column_config.TextColumn("Chữ gốc", disabled=True),
+                        "Chữ mới (để trống = xóa)": st.column_config.TextColumn("Chữ mới (để trống = xóa)"),
+                        "Cỡ (px)": st.column_config.NumberColumn("Cỡ (px)", min_value=6, max_value=260, step=1, width="small"),
+                        "Màu": st.column_config.TextColumn("Màu", width="small"),
+                    },
+                    key=f"scan_editor_{st.session_state.cmd_scan_rev}",
+                )
+
+                sa1, sa2 = st.columns([1.6, 1.0])
+                if sa1.button("👁️ Đưa các vùng đã tích vào Xem trước", type="primary", width="stretch"):
+                    chosen_ops: List[Dict[str, Any]] = []
+                    for row_i, row in edited_df.iterrows():
+                        orig_r = dict(scanned_list[int(row_i)])
+                        is_sel = bool(row["Chọn"])
+                        new_val = str(row["Chữ mới (để trống = xóa)"] or "")
+                        orig_r["selected"] = is_sel
+                        orig_r["text"] = new_val
+                        orig_r["font_size_px"] = int(row["Cỡ (px)"])
+                        orig_r["text_color_hex"] = _safe_hex(row["Màu"], orig_r.get("text_color_hex", "#111111"))
+                        scanned_list[int(row_i)] = orig_r
+                        if is_sel:
+                            op_ready = dict(orig_r)
+                            op_ready["enabled"] = True
+                            op_ready["action"] = "erase" if not new_val.strip() else "replace"
+                            op_ready["reason"] = f"Chọn từ vùng quét #{int(row_i) + 1}"
+                            chosen_ops.append(op_ready)
+                    if not chosen_ops:
+                        st.warning("Bạn chưa tích chọn ô nào trong cột **Chọn**.")
+                    else:
+                        st.session_state.cmd_plan_ops = chosen_ops
+                        st.session_state.cmd_plan_summary = f"Đã chọn sửa {len(chosen_ops)} vùng từ danh sách quét"
+                        st.session_state.cmd_plan_rev += 1
+                        st.session_state.cmd_visual_preview = None
+                        st.rerun()
+                if sa2.button("🧹 Xóa danh sách quét", width="stretch"):
+                    st.session_state.cmd_scanned_regions = []
+                    st.rerun()
+
+        # --- SECTION C: Proposed Image Placement Review & Fine-Tuning ---
+        placements: List[Dict[str, Any]] = st.session_state.cmd_placements
+        has_active_placement = bool(placements) and st.session_state.cmd_attach_orig is not None
+        if has_active_placement:
             st.divider()
-            with st.expander("⚡ Tìm & Thay thế nhanh / Sửa trực tiếp dòng PDF (0 Token AI — Miễn phí)", expanded=not bool(st.session_state.cmd_plan_ops)):
+            st.markdown("#### 📌 Vị trí ghép ảnh AI đề xuất")
+            if st.session_state.cmd_place_summary:
+                st.caption(f"💬 {st.session_state.cmd_place_summary}")
+
+            pl_labels = [f"{p['label']} — {p.get('reason', '')[:45]}" for p in placements]
+            cur_pl_idx = min(int(st.session_state.cmd_placement_idx), len(placements) - 1)
+            new_pl_idx = st.selectbox(
+                "Chọn phương án vị trí đề xuất",
+                list(range(len(placements))),
+                index=cur_pl_idx,
+                format_func=lambda idx_p: pl_labels[idx_p],
+                key=f"cmd_pl_sel_{st.session_state.cmd_place_rev}",
+            )
+            if new_pl_idx != cur_pl_idx:
+                st.session_state.cmd_placement_idx = new_pl_idx
+                _apply_selected_placement(placements[new_pl_idx])
+                st.rerun()
+
+            pr = int(st.session_state.cmd_place_rev)
+            pt1, pt2 = st.columns(2)
+            st.session_state.cmd_place_blend = (
+                "multiply"
+                if pt1.checkbox("🖋️ Hòa trộn Multiply (mực thật)", value=(st.session_state.cmd_place_blend == "multiply"), key=f"cpl_mul_{pr}")
+                else "normal"
+            )
+            st.session_state.cmd_place_clean = pt2.checkbox(
+                "🧹 Xóa ảnh/chữ cũ bên dưới",
+                value=bool(st.session_state.cmd_place_clean),
+                key=f"cpl_cln_{pr}",
+            )
+            ps1, ps2, ps3 = st.columns(3)
+            st.session_state.cmd_place_w = ps1.slider("Rộng (px)", 16, max(img_w, 400), min(max(16, int(st.session_state.cmd_place_w)), max(img_w, 400)), key=f"cpl_w_{pr}")
+            st.session_state.cmd_place_rot = ps2.slider("Xoay (°)", -180.0, 180.0, float(st.session_state.cmd_place_rot), step=0.5, key=f"cpl_rot_{pr}")
+            st.session_state.cmd_place_op = ps3.slider("Độ mờ (%)", 10, 100, int(st.session_state.cmd_place_op), key=f"cpl_op_{pr}")
+
+            ps4, ps5 = st.columns(2)
+            st.session_state.cmd_place_cx = ps4.slider("Tâm X (px)", 0, img_w, min(img_w, max(0, int(st.session_state.cmd_place_cx))), key=f"cpl_cx_{pr}")
+            st.session_state.cmd_place_cy = ps5.slider("Tâm Y (px)", 0, img_h, min(img_h, max(0, int(st.session_state.cmd_place_cy))), key=f"cpl_cy_{pr}")
+
+        # --- Zero-Token Instant Find & Replace for Selectable PDFs ---
+        if has_pdf_text_layer and st.session_state.pdf_bytes is not None:
+            with st.expander("⚡ Tìm & Thay thế nhanh trên PDF gốc (0 Token AI)", expanded=False):
                 fr1, fr2, fr3 = st.columns([1.2, 1.2, 0.9])
                 find_q = fr1.text_input("Tìm chữ", placeholder="VD: 05/12/2026", key="pdf_find_q")
-                repl_q = fr2.text_input("Thay bằng", placeholder="VD: 14/12/2026", key="pdf_repl_q")
-                if fr3.button("🔎 Tìm & Tạo xem trước", width="stretch", disabled=not bool(find_q.strip())):
+                repl_q = fr2.text_input("Thay bằng", placeholder="VD: 15/12/2026", key="pdf_repl_q")
+                if fr3.button("🔎 Tìm & Xem trước", width="stretch", disabled=not bool(find_q.strip())):
                     ops_fr = build_find_replace_ops_pdf(
                         pdf_bytes=st.session_state.pdf_bytes,
                         page_index=st.session_state.current_page,
@@ -1313,49 +1869,22 @@ if selected_mode == "🤖 Ra lệnh AI (PDFSimpli)":
                         st.session_state.cmd_visual_preview = None
                         st.rerun()
 
-                st.caption("Hoặc chọn nhanh bất kỳ dòng chữ nào trên trang PDF để sửa tức thì:")
-                filter_line = st.text_input("Lọc danh sách dòng chữ", placeholder="Gõ vài chữ để lọc nhanh...", key="pdf_line_filter")
-                filtered_lines = [
-                    ln for ln in pdf_lines_current
-                    if not filter_line.strip() or filter_line.strip().lower() in ln["text"].lower()
-                ]
-                if filtered_lines:
-                    line_options = {
-                        f"#{ln['id'] + 1} | {ln['text'][:52]} ({ln['font_name'].split('(')[0].strip()}, {ln['font_size_px']}px, {ln['text_color_hex']})": ln
-                        for ln in filtered_lines[:80]
-                    }
-                    chosen_lbl = st.selectbox("Chọn dòng cần sửa", list(line_options.keys()), key="pdf_direct_sel")
-                    chosen_ln = line_options[chosen_lbl]
-                    dc1, dc2 = st.columns([2.2, 0.9])
-                    direct_new_txt = dc1.text_input(
-                        "Nội dung mới cho dòng này (để trống = xóa dòng)",
-                        value=chosen_ln["text"],
-                        key=f"pdf_direct_txt_{chosen_ln['id']}",
-                    )
-                    if dc2.button("➕ Đưa vào Xem trước", width="stretch"):
-                        new_op = build_direct_pdf_line_op(chosen_ln, direct_new_txt, active_img)
-                        st.session_state.cmd_plan_ops = list(st.session_state.cmd_plan_ops) + [new_op]
-                        st.session_state.cmd_plan_rev += 1
-                        st.session_state.cmd_plan_summary = f"Đã thêm thao tác sửa dòng #{chosen_ln['id'] + 1}"
-                        st.session_state.cmd_visual_preview = None
-                        st.rerun()
-
-        # --- Planned Operations Review & Quick Fine-Tune ---
+        # --- Planned Text Operations Review & Combined Apply ---
         plan_ops: List[Dict[str, Any]] = st.session_state.cmd_plan_ops
         rev_tag = st.session_state.cmd_plan_rev
         fonts_list = available_fonts()
 
         if plan_ops:
             st.divider()
-            st.markdown(f"#### 📋 Kế hoạch chỉnh sửa ({len(plan_ops)} thao tác)")
+            st.markdown(f"#### 📋 Kế hoạch sửa chữ ({len(plan_ops)} thao tác)")
             if st.session_state.cmd_plan_summary:
                 st.caption(f"📝 {st.session_state.cmd_plan_summary}")
 
             for i, op in enumerate(plan_ops):
                 tag_act = "🧹 XÓA" if (op.get("action") == "erase" or not str(op.get("text", "")).strip()) else "✍️ SỬA"
-                old_s = str(op.get("old_text", ""))[:26]
-                new_s = str(op.get("text", ""))[:26]
-                with st.expander(f"#{i + 1} [{tag_act}] `{old_s}` → `{new_s or '(xóa)'}`", expanded=(len(plan_ops) <= 3)):
+                old_s = str(op.get("old_text", ""))[:24]
+                new_s = str(op.get("text", ""))[:24]
+                with st.expander(f"#{i + 1} [{tag_act}] `{old_s}` → `{new_s or '(xóa)'}`", expanded=(len(plan_ops) <= 2)):
                     oc1, oc2, oc3 = st.columns([1.0, 1.2, 1.0])
                     op["enabled"] = oc1.checkbox("Áp dụng", value=bool(op.get("enabled", True)), key=f"cmd_en_{i}_{rev_tag}")
                     op["text_color_hex"] = oc2.color_picker("Màu mực", value=_safe_hex(op.get("text_color_hex"), "#111111"), key=f"cmd_tc_{i}_{rev_tag}")
@@ -1373,17 +1902,43 @@ if selected_mode == "🤖 Ra lệnh AI (PDFSimpli)":
                     if op.get("reason"):
                         st.caption(f"💬 {op['reason']} • Nguồn khớp: `{op.get('source', 'cv')}`")
 
-            # Live Preview Rendering
-            cmd_preview_img = batch_render_text_items(active_img, plan_ops)
-            ap1, ap2 = st.columns([1.6, 1.0])
+        # Build combined preview (text ops + proposed image overlay!)
+        if plan_ops or has_active_placement:
+            cmd_preview_img = batch_render_text_items(active_img, plan_ops) if plan_ops else active_img.copy()
+            if has_active_placement:
+                eff_ov = _get_effective_cmd_overlay()
+                if eff_ov is not None:
+                    active_pl = placements[min(int(st.session_state.cmd_placement_idx), len(placements) - 1)]
+                    cmd_preview_img = composite_overlay(
+                        base_img=cmd_preview_img,
+                        overlay_rgba=eff_ov,
+                        center_x=int(st.session_state.cmd_place_cx),
+                        center_y=int(st.session_state.cmd_place_cy),
+                        target_width=int(st.session_state.cmd_place_w),
+                        rotation_deg=float(st.session_state.cmd_place_rot),
+                        opacity_pct=int(st.session_state.cmd_place_op),
+                        blend_mode=str(st.session_state.cmd_place_blend),
+                        clean_box=active_pl["box"] if st.session_state.cmd_place_clean else None,
+                    )
+
             enabled_ops = [o for o in plan_ops if o.get("enabled", True)]
-            if ap1.button(f"✅ Áp dụng {len(enabled_ops)} thao tác vào tài liệu", type="primary", width="stretch", disabled=not enabled_ops):
+            ap_parts = []
+            if enabled_ops:
+                ap_parts.append(f"{len(enabled_ops)} sửa chữ")
+            if has_active_placement:
+                ap_parts.append("ghép ảnh")
+            ap_label = f"✅ Áp dụng ({' + '.join(ap_parts)}) vào tài liệu"
+
+            ap1, ap2 = st.columns([1.65, 1.0])
+            if ap1.button(ap_label, type="primary", width="stretch", disabled=not bool(ap_parts)):
                 commit_edit(cmd_preview_img)
-                st.success(f"Đã áp dụng {len(enabled_ops)} thay đổi chuẩn Font & Màu!")
+                st.success("Đã áp dụng hoàn chỉnh vào tài liệu!")
                 st.rerun()
-            if ap2.button("🗑️ Hủy kế hoạch", width="stretch"):
+            if ap2.button("🗑️ Hủy xem trước", width="stretch"):
                 st.session_state.cmd_plan_ops = []
                 st.session_state.cmd_plan_summary = ""
+                st.session_state.cmd_placements = []
+                st.session_state.cmd_place_summary = ""
                 st.rerun()
         elif st.session_state.cmd_visual_preview is not None:
             st.divider()
@@ -1396,14 +1951,12 @@ if selected_mode == "🤖 Ra lệnh AI (PDFSimpli)":
                 st.session_state.cmd_visual_preview = None
                 st.rerun()
 
+    # --- Left Column Live Visual Output ---
     with cmd_left:
-        if st.session_state.cmd_plan_ops:
-            enabled_ops = [o for o in st.session_state.cmd_plan_ops if o.get("enabled", True)]
-            if cmd_preview_img is None:
-                cmd_preview_img = batch_render_text_items(active_img, st.session_state.cmd_plan_ops)
+        if cmd_preview_img is not None:
             view_choice = st.radio(
                 "Chế độ xem kết quả",
-                ["👁️ Bản sau khi sửa", "🌗 Chia đôi Trước/Sau", "🎯 Vị trí khung sửa"],
+                ["👁️ Bản sau khi sửa", "🌗 Chia đôi Trước/Sau", "🎯 Bản đồ vùng sửa"],
                 horizontal=True,
                 key="cmd_view_mode",
             )
@@ -1411,17 +1964,25 @@ if selected_mode == "🤖 Ra lệnh AI (PDFSimpli)":
                 sp = st.slider("Kéo so sánh Trước ◀━━▶ Sau", 0, 100, int(st.session_state.cmd_split_pct), key="cmd_sp_sl")
                 st.session_state.cmd_split_pct = sp
                 st.image(make_split_comparison_image(active_img, cmd_preview_img, split_pct=sp, max_width=1150), width="stretch")
-            elif view_choice == "🎯 Vị trí khung sửa":
-                st.image(_draw_annotated_boxes(active_img, st.session_state.cmd_plan_ops, max_width=1150), width="stretch")
+            elif view_choice == "🎯 Bản đồ vùng sửa":
+                boxes_map = list(st.session_state.cmd_plan_ops)
+                if has_active_placement:
+                    active_pl = placements[min(int(st.session_state.cmd_placement_idx), len(placements) - 1)]
+                    boxes_map.append({"enabled": True, "action": "replace", "text": "IMG", "box": active_pl["box"]})
+                st.image(_draw_annotated_boxes(active_img, boxes_map, max_width=1150), width="stretch")
             else:
-                st.image(cmd_preview_img, caption="Xem trước bản sau khi sửa", width="stretch")
+                st.image(cmd_preview_img, caption="Xem trước bản sau khi sửa / ghép", width="stretch")
 
-            if enabled_ops:
+            changed_boxes = [o["box"] for o in st.session_state.cmd_plan_ops if o.get("enabled", True)]
+            if has_active_placement:
+                cx_p, cy_p = int(st.session_state.cmd_place_cx), int(st.session_state.cmd_place_cy)
+                hw_p = max(40, int(st.session_state.cmd_place_w) // 2)
+                changed_boxes.append((max(0, cx_p - hw_p), max(0, cy_p - hw_p), min(img_w, cx_p + hw_p), min(img_h, cy_p + hw_p)))
+            if changed_boxes:
                 st.markdown("**🔍 Phóng đại cận cảnh vùng thay đổi (Trước → Sau)**")
-                boxes_changed = [o["box"] for o in enabled_ops]
                 zc1, zc2 = st.columns(2)
-                zc1.image(_crop_union_with_context(active_img, boxes_changed, pad=44), caption="Trước (Gốc)", width="stretch")
-                zc2.image(_crop_union_with_context(cmd_preview_img, boxes_changed, pad=44), caption="Sau (Đã sửa)", width="stretch")
+                zc1.image(_crop_union_with_context(active_img, changed_boxes, pad=44), caption="Trước (Gốc)", width="stretch")
+                zc2.image(_crop_union_with_context(cmd_preview_img, changed_boxes, pad=44), caption="Sau (Đã sửa)", width="stretch")
 
         elif st.session_state.cmd_visual_preview is not None:
             st.markdown("#### 👁️ So sánh Trước / Sau (Lệnh Ảnh trực tiếp)")
@@ -1430,7 +1991,11 @@ if selected_mode == "🤖 Ra lệnh AI (PDFSimpli)":
                 make_split_comparison_image(active_img, st.session_state.cmd_visual_preview, split_pct=sp, max_width=1150),
                 width="stretch",
             )
-        else:
+        elif st.session_state.cmd_scanned_regions:
+            st.markdown(f"#### 🎯 Bản đồ {len(st.session_state.cmd_scanned_regions)} vùng đã quét (tích chọn ở cột bên phải)")
+            scan_map_ops = [{"enabled": True, "action": "replace", "text": r.get("old_text", "x"), "box": r["box"]} for r in st.session_state.cmd_scanned_regions]
+            st.image(_draw_annotated_boxes(active_img, scan_map_ops, max_width=1150), width="stretch")
+        elif not st.session_state.cmd_draw_roi:
             st.markdown("#### 📄 Tài liệu hiện tại")
             st.image(work_img, width="stretch")
 
@@ -1562,6 +2127,7 @@ elif selected_mode == "✍️ Sửa chữ chuẩn xác (Batch)":
                             full_img=active_img,
                             box=entry["box"],
                             model=cfg.get("gemini_vision_model", "gemini-2.5-flash"),
+                            backup_cfg=cfg,
                         )
                         _apply_ai_analysis_to_entry(entry, info)
                         if (info.get("_meta") or {}).get("fallback_triggered"):
@@ -1625,6 +2191,7 @@ elif selected_mode == "✍️ Sửa chữ chuẩn xác (Batch)":
                                     full_img=active_img,
                                     box=entry["box"],
                                     model=cfg.get("gemini_vision_model", "gemini-2.5-flash"),
+                                    backup_cfg=cfg,
                                 )
                                 _apply_ai_analysis_to_entry(entry, info)
                                 st.rerun()
@@ -1885,10 +2452,11 @@ elif selected_mode == "🧹 Xóa vật thể (Inpaint)":
 
         engine_opts = [
             "Gemini AI Inpainting (Tái tạo + tự khớp viền)",
+            "Cloudflare Workers AI Inpainting (Miễn phí 10k/ngày)",
             "Replicate AI Inpainting (LaMa / Flux / SDXL)",
             "Cục bộ nhanh (OpenCV Telea — Offline)",
         ]
-        default_eng_idx = 0 if gemini_ok else (1 if replicate_ok else 2)
+        default_eng_idx = 0 if gemini_ok else (1 if cloudflare_ok else (2 if replicate_ok else 3))
         inpaint_engine = st.selectbox("Động cơ xử lý", engine_opts, index=default_eng_idx)
 
         inpaint_prompt = st.text_input(
@@ -1943,7 +2511,18 @@ elif selected_mode == "🧹 Xóa vật thể (Inpaint)":
                             return_meta=True,
                         )
                         if meta.get("fallback_triggered"):
-                            st.info(f"⚡ Đã tự động chuyển sang Gemini Key dự phòng #{meta.get('used_key_index')}.")
+                            st.info(
+                                f"⚡ Đã tự động chuyển sang `{meta.get('used_model')}` (Key #{meta.get('used_key_index')})."
+                            )
+                    elif inpaint_engine.startswith("Cloudflare"):
+                        out = inpaint_with_cloudflare(
+                            account_id=cfg.get("cloudflare_account_id", ""),
+                            api_token=cfg.get("cloudflare_api_token", ""),
+                            original_img=active_img,
+                            mask_img=mask_img,
+                            custom_prompt=inpaint_prompt,
+                            feather_px=feather_px,
+                        )
                     elif inpaint_engine.startswith("Replicate"):
                         out = inpaint_with_replicate(
                             api_key=cfg.get("replicate_api_key", ""),

@@ -1,12 +1,14 @@
-"""AI Client for Gemini API (google-genai, supporting AQ.* & AIza* keys + multi-key fallback)
-and Replicate REST API.
+"""AI Client for Gemini API (multi-key + multi-model automatic fallback),
+Free OpenAI-compatible Vision backups (GitHub Models / OpenRouter / Groq / Custom),
+Cloudflare Workers AI Free Inpainting, and Replicate REST API.
 
 Handles:
-1. Precision Text Region OCR & Style Analysis (Gemini Vision + CV exact pixel color/size/baseline)
-2. PDFSimpli-style Natural Language Command Planner (for both Text-Layer PDFs & Scanned Images)
-3. Direct Visual Command Execution & Smart Inpainting (with sub-pixel seam alignment)
-4. AI Background Removal (Replicate RMBG)
-5. Live API key connectivity verification & dynamic available-model discovery
+1. Precision Text Region OCR & Style Analysis (Vision + CV exact color/size/baseline)
+2. PDFSimpli-style Natural Language Command Planner (Text-Layer PDFs & Scanned Images)
+3. Page / ROI Region Scanner (scan all editable text blocks so user can pick which to change)
+4. AI Smart Image Placement Planner (paste/attach a stamp, signature, logo, photo -> AI proposes exact placement)
+5. Direct Visual Command Execution & Smart Inpainting (Gemini / Cloudflare / Replicate)
+6. Live API key connectivity verification & dynamic available-model discovery
 """
 
 from __future__ import annotations
@@ -25,14 +27,23 @@ from PIL import Image
 
 from core.config_store import mask_api_key, normalize_key_list
 from core.fonts import map_ai_family_to_font
-from core.image_ops import (
-    analyze_box_typography_cv,
-    blend_inpainted_region,
-    estimate_border_color,
-    rgb_to_hex,
-)
+from core.image_ops import analyze_box_typography_cv, blend_inpainted_region
 
 T = TypeVar("T")
+
+GEMINI_VISION_FALLBACK_ORDER: Tuple[str, ...] = (
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-2.5-pro",
+)
+
+GEMINI_IMAGE_FALLBACK_ORDER: Tuple[str, ...] = (
+    "gemini-2.5-flash-image",
+    "gemini-3.1-flash-image",
+    "gemini-3.1-flash-lite-image",
+)
 
 
 class AIClientError(RuntimeError):
@@ -58,9 +69,20 @@ def _pil_to_jpeg_bytes(img: Image.Image, max_side: int = 1600, quality: int = 90
     return buf.getvalue(), im.size
 
 
-def _pil_to_data_uri(img: Image.Image) -> str:
-    b64 = base64.b64encode(_pil_to_png_bytes(img)).decode("ascii")
-    return f"data:image/png;base64,{b64}"
+def _pil_to_data_uri(img: Image.Image, fmt: str = "PNG", quality: int = 90) -> str:
+    buf = io.BytesIO()
+    if fmt.upper() == "JPEG":
+        img.convert("RGB").save(buf, format="JPEG", quality=quality)
+        mime = "image/jpeg"
+    else:
+        img.save(buf, format="PNG")
+        mime = "image/png"
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return f"data:{mime};base64,{b64}"
+
+
+def _bytes_to_data_uri(raw: bytes, mime: str = "image/jpeg") -> str:
+    return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
 
 
 def _extract_json_block(text: str) -> Dict[str, Any]:
@@ -76,59 +98,64 @@ def _extract_json_block(text: str) -> Dict[str, Any]:
     return json.loads(cleaned)
 
 
-def _is_retryable_key_error(exc: Exception) -> bool:
-    """Return True if the error warrants automatic fallback to the next backup API key."""
+def _is_model_level_error(exc: Exception) -> bool:
+    """Return True if the error is model-wide (503 high demand / 404 model not found)
+    so we should immediately switch to the next fallback model instead of trying all keys on the same broken model.
+    """
     msg = f"{type(exc).__name__}: {exc}".lower()
-    markers = (
-        "429",
-        "resource_exhausted",
-        "quota",
-        "rate limit",
-        "too many requests",
-        "401",
-        "403",
-        "api_key_invalid",
-        "invalid api key",
-        "permission_denied",
-        "unauthenticated",
-        "500",
-        "502",
-        "503",
-        "504",
-        "unavailable",
-        "deadline",
-        "timeout",
-        "timed out",
-        "connection",
-        "network",
-        "reset by peer",
+    return any(
+        m in msg
+        for m in (
+            "503",
+            "unavailable",
+            "high demand",
+            "overloaded",
+            "404",
+            "not_found",
+            "not found",
+            "is not supported",
+        )
     )
-    return any(m in msg for m in markers)
 
 
 def _summarize_short_error(exc: Exception) -> str:
     txt = str(exc).strip().replace("\n", " ")
+    if "503" in txt or "UNAVAILABLE" in txt or "high demand" in txt.lower():
+        return "503 Model quá tải tạm thời"
     if "429" in txt or "RESOURCE_EXHAUSTED" in txt:
         return "429 Hết hạn mức (Quota Exceeded)"
     if "401" in txt or "403" in txt or "API_KEY_INVALID" in txt:
         return "Lỗi xác thực Key (401/403)"
     if "404" in txt or "NOT_FOUND" in txt:
-        return f"Model không khả dụng (404): {txt[:120]}"
+        return f"Model không khả dụng (404)"
     return txt[:160]
+
+
+def _build_model_chain(primary: str, defaults: Sequence[str]) -> List[str]:
+    chain: List[str] = []
+    if primary and primary.strip():
+        chain.append(primary.strip())
+    for m in defaults:
+        if m not in chain:
+            chain.append(m)
+    return chain
 
 
 def _run_gemini_with_fallback(
     api_keys: str | Sequence[str],
-    call_fn: Callable[[Any], T],
+    call_fn: Callable[[Any, str], T],
+    primary_model: str,
+    fallback_models: Sequence[str] = GEMINI_VISION_FALLBACK_ORDER,
     operation_label: str = "Gemini API",
 ) -> Tuple[T, Dict[str, Any]]:
-    """Execute a `google-genai` call across a list of API keys (`AQ.*` or `AIza*`),
-    automatically failing over to the next key on quota (429), auth, or connection errors.
+    """Execute a `google-genai` call across BOTH fallback models AND backup API keys.
+    - On 503 / 404 (model overloaded or unavailable), immediately moves to the next model!
+    - On 429 / auth error, moves to the next API key, and if all keys fail on that model, moves to the next model!
     """
     keys = normalize_key_list(api_keys)
     if not keys:
         raise AIClientError(
-            "Chưa có Gemini API Key. Vui lòng nhập Key (định dạng AQ. hoặc AIza...) ở Sidebar hoặc Streamlit Secrets."
+            "Chưa có Gemini API Key. Vui lòng nhập Gemini Key hoặc Key dự phòng (GitHub Models / OpenRouter / Groq) ở Sidebar."
         )
 
     try:
@@ -136,37 +163,198 @@ def _run_gemini_with_fallback(
     except ImportError as exc:
         raise AIClientError(f"Chưa cài thư viện google-genai: {exc}") from exc
 
+    models_to_try = _build_model_chain(primary_model, fallback_models)
     errors: List[str] = []
-    for idx, key in enumerate(keys, start=1):
-        try:
-            client = genai.Client(api_key=key)
-            result = call_fn(client)
-            meta = {
-                "used_key_index": idx,
-                "total_keys": len(keys),
-                "used_key_masked": mask_api_key(key),
-                "fallback_triggered": idx > 1,
-                "previous_errors": errors,
-            }
-            return result, meta
-        except Exception as exc:
-            short_err = _summarize_short_error(exc)
-            errors.append(f"Key {idx} ({mask_api_key(key)}): {short_err}")
-            has_next = idx < len(keys)
-            if has_next and _is_retryable_key_error(exc):
-                continue
-            if has_next:
+
+    for m_idx, mdl in enumerate(models_to_try):
+        for k_idx, key in enumerate(keys, start=1):
+            try:
+                client = genai.Client(api_key=key)
+                result = call_fn(client, mdl)
+                meta = {
+                    "provider": "gemini",
+                    "used_model": mdl,
+                    "used_key_index": k_idx,
+                    "total_keys": len(keys),
+                    "used_key_masked": mask_api_key(key),
+                    "fallback_triggered": (k_idx > 1 or m_idx > 0),
+                    "model_fallback_triggered": m_idx > 0,
+                    "previous_errors": errors,
+                }
+                return result, meta
+            except Exception as exc:
+                short_err = _summarize_short_error(exc)
+                errors.append(f"{mdl} [Key {k_idx}]: {short_err}")
+                # If the model itself is overloaded (503) or missing (404), skip remaining keys and try next model immediately!
+                if _is_model_level_error(exc):
+                    break
+                # Otherwise try next key for this model
                 continue
 
-    detail = " | ".join(errors)
-    extra_tip = ""
-    if all("429" in e for e in errors):
-        extra_tip = (
-            " Gợi ý: Các Key đều đang chạm hạn mức 429 cho model này — "
-            "hãy thử đổi model nhẹ hơn ở Sidebar, bật Billing trên Google AI Studio, "
-            "hoặc dùng tính năng Tìm & Thay thế / OpenCV cục bộ."
+    detail = " | ".join(errors[-5:])
+    raise AIClientError(
+        f"Lỗi {operation_label} (đã thử {len(models_to_try)} model × {len(keys)} Key): {detail}. "
+        "Gợi ý: Hãy thêm 1 Key dự phòng miễn phí (GitHub Models / OpenRouter / Groq) ở Sidebar để tự động thay thế khi Gemini quá tải."
+    )
+
+
+def _call_openai_compat_vision(
+    api_key: str,
+    base_url: str,
+    model: str,
+    prompt: str,
+    image_data_uris: Sequence[str],
+    expect_json: bool = True,
+    timeout_sec: int = 75,
+) -> Tuple[str, Dict[str, Any]]:
+    """Call any OpenAI-compatible Vision API (GitHub Models, OpenRouter, Groq, OpenAI, Custom)."""
+    key = (api_key or "").strip()
+    if not key:
+        raise AIClientError("Chưa cấu hình Backup Vision API Key.")
+
+    url_base = (base_url or "https://models.github.ai/inference").strip().rstrip("/")
+    endpoint = url_base if url_base.endswith("/chat/completions") else f"{url_base}/chat/completions"
+
+    headers: Dict[str, str] = {
+        "Authorization": f"Bearer {key}",
+        "Content-Type": "application/json",
+    }
+    if "openrouter.ai" in url_base.lower():
+        headers["HTTP-Referer"] = "https://github.com/cuongqd85/ai-magic-editor"
+        headers["X-Title"] = "AI MAGIC EDITOR"
+
+    content_parts: List[Dict[str, Any]] = [{"type": "text", "text": prompt}]
+    for uri in image_data_uris:
+        content_parts.append({"type": "image_url", "image_url": {"url": uri}})
+
+    body: Dict[str, Any] = {
+        "model": model.strip(),
+        "messages": [{"role": "user", "content": content_parts}],
+        "temperature": 0.1,
+    }
+    if expect_json:
+        body["response_format"] = {"type": "json_object"}
+
+    resp = requests.post(endpoint, headers=headers, json=body, timeout=timeout_sec)
+    # Retry once without `response_format` if a provider/model rejects json_object mode
+    if resp.status_code == 400 and expect_json:
+        body.pop("response_format", None)
+        resp = requests.post(endpoint, headers=headers, json=body, timeout=timeout_sec)
+
+    if resp.status_code not in (200, 201):
+        raise AIClientError(f"Backup Vision API ({model}) HTTP {resp.status_code}: {resp.text[:260]}")
+
+    payload = resp.json()
+    choices = payload.get("choices") or []
+    if not choices:
+        raise AIClientError(f"Backup Vision API ({model}) không trả về nội dung.")
+    msg = choices[0].get("message") or {}
+    txt = msg.get("content") or ""
+    if isinstance(txt, list):
+        txt = "".join(str(p.get("text", "")) for p in txt if isinstance(p, dict))
+    txt = str(txt).strip()
+    if not txt:
+        raise AIClientError(f"Backup Vision API ({model}) trả về rỗng.")
+
+    meta = {
+        "provider": "backup_openai_compat",
+        "used_model": model,
+        "used_key_masked": mask_api_key(key),
+        "fallback_triggered": True,
+    }
+    return txt, meta
+
+
+def _run_vision_json_smart(
+    api_keys: str | Sequence[str],
+    gemini_model: str,
+    prompt: str,
+    images_bytes_and_mime: Sequence[Tuple[bytes, str]],
+    backup_cfg: Optional[Dict[str, Any]] = None,
+    operation_label: str = "AI Vision",
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Unified smart Vision JSON executor:
+    Supports:
+    - `auto`: Gemini (multi-model + multi-key fallback) -> automatic failover to Backup OpenAI-compat Vision!
+    - `backup_first`: Backup OpenAI-compat Vision -> failover to Gemini!
+    - `gemini_only`: Gemini (multi-model + multi-key fallback) only.
+    """
+    bcfg = backup_cfg or {}
+    mode = str(bcfg.get("vision_provider_mode", "auto")).lower()
+    backup_key = str(bcfg.get("backup_vision_api_key", "")).strip()
+    backup_url = str(bcfg.get("backup_vision_base_url", "https://models.github.ai/inference")).strip()
+    backup_model = str(bcfg.get("backup_vision_model", "openai/gpt-4o")).strip()
+    has_gemini = bool(normalize_key_list(api_keys))
+    has_backup = bool(backup_key and backup_model)
+
+    def _run_gemini() -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        try:
+            from google.genai import types
+        except ImportError as exc:
+            raise AIClientError(f"Chưa cài thư viện google-genai: {exc}") from exc
+
+        parts = [types.Part.from_bytes(data=raw, mime_type=mime) for raw, mime in images_bytes_and_mime]
+        parts.append(prompt)
+
+        def _invoke(client: Any, mdl: str) -> Any:
+            return client.models.generate_content(
+                model=mdl,
+                contents=parts,
+                config=types.GenerateContentConfig(
+                    temperature=0.1,
+                    response_mime_type="application/json",
+                ),
+            )
+
+        resp, meta = _run_gemini_with_fallback(
+            api_keys=api_keys,
+            call_fn=_invoke,
+            primary_model=gemini_model,
+            fallback_models=GEMINI_VISION_FALLBACK_ORDER,
+            operation_label=operation_label,
         )
-    raise AIClientError(f"Lỗi {operation_label} trên tất cả {len(keys)} Key: {detail}.{extra_tip}")
+        raw_txt = getattr(resp, "text", None) or ""
+        if not raw_txt:
+            raise AIClientError("Gemini không trả về dữ liệu văn bản.")
+        return _extract_json_block(raw_txt), meta
+
+    def _run_backup() -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        uris = [_bytes_to_data_uri(raw, mime) for raw, mime in images_bytes_and_mime]
+        raw_txt, meta = _call_openai_compat_vision(
+            api_key=backup_key,
+            base_url=backup_url,
+            model=backup_model,
+            prompt=prompt,
+            image_data_uris=uris,
+            expect_json=True,
+        )
+        return _extract_json_block(raw_txt), meta
+
+    if mode == "backup_first" and has_backup:
+        try:
+            return _run_backup()
+        except Exception as b_err:
+            if has_gemini:
+                return _run_gemini()
+            raise AIClientError(f"Lỗi {operation_label} trên Backup Vision: {b_err}") from b_err
+
+    if has_gemini:
+        try:
+            return _run_gemini()
+        except Exception as g_err:
+            if mode != "gemini_only" and has_backup:
+                data, b_meta = _run_backup()
+                b_meta["fallback_reason"] = str(g_err)[:140]
+                return data, b_meta
+            raise
+
+    if has_backup:
+        return _run_backup()
+
+    raise AIClientError(
+        "Chưa có API Key nào (Gemini hoặc Backup GitHub Models / OpenRouter / Groq). "
+        "Vui lòng nhập Key ở Sidebar."
+    )
 
 
 def test_gemini_keys(
@@ -209,9 +397,35 @@ def test_gemini_keys(
     return results
 
 
+def test_backup_vision_key(api_key: str, base_url: str, model: str) -> Tuple[bool, str]:
+    """Test connectivity of a free backup OpenAI-compatible Vision API key."""
+    try:
+        key = (api_key or "").strip()
+        if not key:
+            return False, "Chưa nhập Backup Vision Key."
+        url_base = (base_url or "").strip().rstrip("/")
+        endpoint = url_base if url_base.endswith("/chat/completions") else f"{url_base}/chat/completions"
+        headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+        if "openrouter.ai" in url_base.lower():
+            headers["HTTP-Referer"] = "https://github.com/cuongqd85/ai-magic-editor"
+            headers["X-Title"] = "AI MAGIC EDITOR"
+        resp = requests.post(
+            endpoint,
+            headers=headers,
+            json={"model": model.strip(), "messages": [{"role": "user", "content": "Reply with exact word: OK"}], "max_tokens": 12},
+            timeout=25,
+        )
+        if resp.status_code not in (200, 201):
+            return False, f"HTTP {resp.status_code}: {resp.text[:180]}"
+        txt = ((resp.json().get("choices") or [{}])[0].get("message") or {}).get("content", "OK")
+        return True, f"Kết nối thành công ({model}) → {str(txt).strip()[:24]}"
+    except Exception as exc:
+        return False, str(exc)[:180]
+
+
 def list_available_gemini_models(api_keys: str | Sequence[str]) -> Tuple[List[str], List[str]]:
     """Query Google GenAI API for available vision/text models and image-edit models."""
-    def _invoke(client: Any) -> Tuple[List[str], List[str]]:
+    def _invoke(client: Any, _mdl: str) -> Tuple[List[str], List[str]]:
         vision_models: List[str] = []
         image_models: List[str] = []
         for m in client.models.list():
@@ -227,11 +441,11 @@ def list_available_gemini_models(api_keys: str | Sequence[str]) -> Tuple[List[st
                 image_models.append(name)
             else:
                 vision_models.append(name)
-        vision_models = sorted(set(vision_models), reverse=True)
-        image_models = sorted(set(image_models), reverse=True)
-        return vision_models, image_models
+        return sorted(set(vision_models), reverse=True), sorted(set(image_models), reverse=True)
 
-    (v_list, i_list), _ = _run_gemini_with_fallback(api_keys, _invoke, operation_label="List Gemini Models")
+    (v_list, i_list), _ = _run_gemini_with_fallback(
+        api_keys, _invoke, primary_model="list", fallback_models=(), operation_label="List Gemini Models"
+    )
     return v_list, i_list
 
 
@@ -276,7 +490,6 @@ def _compute_context_crop(
 
 
 def _create_magenta_overlay(img_rgb: Image.Image, mask_l: Image.Image) -> Image.Image:
-    """Paint bright magenta (#FF00FF) over masked pixels to guide Gemini image editing."""
     arr = np.asarray(img_rgb.convert("RGB")).copy()
     m = np.asarray(mask_l.convert("L")) > 127
     arr[m] = [255, 0, 255]
@@ -288,16 +501,11 @@ def analyze_text_region_gemini(
     full_img: Image.Image,
     box: Tuple[int, int, int, int],
     model: str = "gemini-2.5-flash",
+    backup_cfg: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Use Gemini Vision API for OCR + font classification, combined with Computer Vision
-    pixel analysis (`analyze_box_typography_cv`) for EXACT ink color, bg color, tight ink box,
-    baseline Y, and PIL-calibrated font size!
+    """OCR + font classification via Gemini (multi-model fallback) or Backup Vision,
+    combined with CV pixel analysis (`analyze_box_typography_cv`) for exact color/size/baseline!
     """
-    try:
-        from google.genai import types
-    except ImportError as exc:
-        raise AIClientError(f"Chưa cài thư viện google-genai: {exc}") from exc
-
     x1, y1, x2, y2 = box
     bw = max(1, x2 - x1)
     bh = max(1, y2 - y1)
@@ -320,35 +528,16 @@ Return ONLY a valid JSON object (no markdown, no extra text) with these exact ke
   "alignment": "<one of: left, center, right>",
   "rotation_deg": <float clockwise rotation in degrees, 0.0 if horizontal>
 }}
-Note: Official Vietnamese documents/contracts/forms most often use "Times New Roman" (serif with sharp bracketed serifs) or "Arial"/"Calibri"/"Tahoma" (clean sans-serif). Inspect serif feet carefully!"""
+Note: Official Vietnamese documents/contracts/forms most often use "Times New Roman" or "Arial"/"Calibri"/"Tahoma"."""
 
-    def _invoke(client: Any) -> Any:
-        return client.models.generate_content(
-            model=model,
-            contents=[
-                types.Part.from_bytes(data=crop_png, mime_type="image/png"),
-                prompt,
-            ],
-            config=types.GenerateContentConfig(
-                temperature=0.1,
-                response_mime_type="application/json",
-            ),
-        )
-
-    response, meta = _run_gemini_with_fallback(
-        api_key,
-        _invoke,
-        operation_label=f"Gemini Vision ({model})",
+    data, meta = _run_vision_json_smart(
+        api_keys=api_key,
+        gemini_model=model,
+        prompt=prompt,
+        images_bytes_and_mime=[(crop_png, "image/png")],
+        backup_cfg=backup_cfg,
+        operation_label="AI Vision OCR",
     )
-
-    raw_text = getattr(response, "text", None) or ""
-    if not raw_text:
-        raise AIClientError("Gemini không trả về dữ liệu văn bản. Hãy thử chọn vùng chữ rõ hơn hoặc đổi model.")
-
-    try:
-        data = _extract_json_block(raw_text)
-    except Exception as exc:
-        raise AIClientError(f"Không thể đọc JSON từ phản hồi Gemini: {exc}\nPhản hồi thô: {raw_text[:300]}") from exc
 
     recognized_text = unicodedata.normalize("NFC", str(data.get("text", "")))
     raw_family = str(data.get("font_family", "Times New Roman"))
@@ -364,7 +553,6 @@ Note: Official Vietnamese documents/contracts/forms most often use "Times New Ro
     if abs(rot) < 0.8:
         rot = 0.0
 
-    # Measure TRUE ink color, bg color, tight ink_box, baseline_y, and PIL-calibrated font size from pixels!
     cv_info = analyze_box_typography_cv(
         img=full_img,
         box=box,
@@ -393,7 +581,7 @@ Note: Official Vietnamese documents/contracts/forms most often use "Times New Ro
         "baseline_y": cv_info["baseline_y"],
         "est_noise": cv_info["est_noise"],
         "est_blur": cv_info["est_blur"],
-        "source": "gemini+cv",
+        "source": f"{meta.get('provider', 'gemini')}+cv",
         "_meta": meta,
     }
 
@@ -404,20 +592,12 @@ def plan_command_on_pdf_lines_gemini(
     pdf_lines: List[Dict[str, Any]],
     page_img: Image.Image,
     model: str = "gemini-2.5-flash",
+    backup_cfg: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """PDFSimpli-style Command Planner for PDF pages with selectable text layer.
-    Sends indexed exact PDF lines + page thumbnail to Gemini and returns structured
-    `replace` / `erase` operations anchored directly to exact PDF line IDs (100% exact font/size/color/baseline!).
-    """
-    try:
-        from google.genai import types
-    except ImportError as exc:
-        raise AIClientError(f"Chưa cài thư viện google-genai: {exc}") from exc
-
+    """PDFSimpli-style Command Planner for PDF pages with selectable text layer."""
     img_w, img_h = page_img.size
     jpeg_bytes, _ = _pil_to_jpeg_bytes(page_img, max_side=1280, quality=85)
 
-    # Compact line catalog with normalized spatial positions so AI understands layout ("góc dưới phải", "cột thành tiền")
     catalog_rows = []
     for ln in pdf_lines[:260]:
         bx1, by1, bx2, by2 = ln["box"]
@@ -462,36 +642,17 @@ Analyze the command and return ONLY a valid JSON object with this schema:
 
 Rules:
 - Only include lines that ACTUALLY need changing according to the user's command.
-- If the user asks to replace a specific word/date/name/number that appears inside a longer line (e.g. changing '05/12/2026' inside 'Hà Nội, ngày 05/12/2026'), prefer setting `match_substring` to the exact old substring and `new_text` to ONLY the new substring so surrounding words stay 100% untouched!
-- If the entire line changes or recalculates cleanly as a whole, set `match_substring` to "" and `new_text` to the full updated line.
+- If replacing a specific word/date/name/number inside a longer line, prefer setting `match_substring` to the exact old substring and `new_text` to ONLY the new substring.
 - Never invent line IDs that do not exist in the list."""
 
-    def _invoke(client: Any) -> Any:
-        return client.models.generate_content(
-            model=model,
-            contents=[
-                types.Part.from_bytes(data=jpeg_bytes, mime_type="image/jpeg"),
-                prompt,
-            ],
-            config=types.GenerateContentConfig(
-                temperature=0.1,
-                response_mime_type="application/json",
-            ),
-        )
-
-    response, meta = _run_gemini_with_fallback(
-        api_key,
-        _invoke,
-        operation_label=f"AI Command Planner ({model})",
+    data, meta = _run_vision_json_smart(
+        api_keys=api_key,
+        gemini_model=model,
+        prompt=prompt,
+        images_bytes_and_mime=[(jpeg_bytes, "image/jpeg")],
+        backup_cfg=backup_cfg,
+        operation_label="AI PDF Command Planner",
     )
-    raw_text = getattr(response, "text", None) or ""
-    if not raw_text:
-        raise AIClientError("AI không trả về kế hoạch chỉnh sửa. Vui lòng thử diễn đạt lại lệnh rõ hơn.")
-
-    try:
-        data = _extract_json_block(raw_text)
-    except Exception as exc:
-        raise AIClientError(f"Không đọc được JSON kế hoạch từ AI: {exc}\n{raw_text[:260]}") from exc
 
     return {
         "summary": str(data.get("summary", "Đã lập kế hoạch chỉnh sửa")),
@@ -502,23 +663,116 @@ Rules:
     }
 
 
+def _calibrate_box2d_ops(
+    raw_ops: List[Dict[str, Any]],
+    full_img: Image.Image,
+    roi_offset: Tuple[int, int] = (0, 0),
+    roi_size: Optional[Tuple[int, int]] = None,
+    source_tag: str = "image+cv",
+) -> List[Dict[str, Any]]:
+    """Convert normalized 0..1000 `box_2d` operations into full-image CV-calibrated specs."""
+    img_w, img_h = full_img.size
+    ox, oy = roi_offset
+    rw, rh = roi_size if roi_size is not None else (img_w, img_h)
+
+    calibrated: List[Dict[str, Any]] = []
+    for idx, op in enumerate(raw_ops):
+        b2d = op.get("box_2d")
+        if not isinstance(b2d, (list, tuple)) or len(b2d) != 4:
+            continue
+        try:
+            ymin, xmin, ymax, xmax = [float(v) for v in b2d]
+        except Exception:
+            continue
+        x1 = max(0, min(img_w - 2, ox + int(round(xmin * rw / 1000.0))))
+        y1 = max(0, min(img_h - 2, oy + int(round(ymin * rh / 1000.0))))
+        x2 = max(x1 + 4, min(img_w, ox + int(round(xmax * rw / 1000.0))))
+        y2 = max(y1 + 4, min(img_h, oy + int(round(ymax * rh / 1000.0))))
+        box = (max(0, x1 - 3), max(0, y1 - 3), min(img_w, x2 + 3), min(img_h, y2 + 3))
+
+        old_txt = unicodedata.normalize("NFC", str(op.get("old_text", op.get("text", ""))))
+        new_txt = unicodedata.normalize("NFC", str(op.get("new_text", old_txt)))
+        action = str(op.get("action", "replace")).lower()
+        if action not in ("replace", "erase"):
+            action = "replace"
+        if action == "erase":
+            new_txt = ""
+
+        mapped_font = map_ai_family_to_font(str(op.get("font_family", "Times New Roman")))
+        is_bold = bool(op.get("bold", False))
+        is_italic = bool(op.get("italic", False))
+
+        cv_info = analyze_box_typography_cv(
+            img=full_img,
+            box=box,
+            known_text=old_txt,
+            font_name=mapped_font,
+            bold=is_bold,
+            italic=is_italic,
+        )
+
+        override_hex = op.get("override_color_hex")
+        text_hex = (
+            str(override_hex).strip()
+            if isinstance(override_hex, str) and re.fullmatch(r"#?[0-9A-Fa-f]{6}", override_hex.strip())
+            else cv_info["text_color_hex"]
+        )
+        if not text_hex.startswith("#"):
+            text_hex = "#" + text_hex
+
+        align = str(op.get("align", cv_info["alignment"])).lower()
+        if align not in ("left", "center", "right"):
+            align = cv_info["alignment"]
+
+        calibrated.append(
+            {
+                "id": idx,
+                "selected": False,
+                "enabled": True,
+                "action": action,
+                "box": box,
+                "ink_box": cv_info["ink_box"],
+                "baseline_y": cv_info["baseline_y"],
+                "old_text": old_txt,
+                "text": new_txt,
+                "font_name": mapped_font,
+                "font_size_px": int(cv_info["font_size_px"]),
+                "bold": is_bold,
+                "italic": is_italic,
+                "text_color_hex": text_hex,
+                "bg_color_hex": cv_info["bg_color_hex"],
+                "align": align,
+                "bg_mode": "stroke_inpaint",
+                "ink_blend": "multiply" if cv_info["est_noise"] >= 1.5 else "normal",
+                "realism_blur": cv_info["est_blur"],
+                "realism_grain": cv_info["est_noise"],
+                "reason": str(op.get("reason", "")),
+                "source": source_tag,
+            }
+        )
+    return calibrated
+
+
 def plan_command_on_image_gemini(
     api_key: str | Sequence[str],
     command: str,
     full_img: Image.Image,
     model: str = "gemini-2.5-flash",
+    roi_box: Optional[Tuple[int, int, int, int]] = None,
+    backup_cfg: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """PDFSimpli-style Command Planner for Images & Scanned PDFs (no text layer).
-    Uses Gemini Vision native 0..1000 `box_2d` localization + CV exact pixel calibration
-    so every planned text edit automatically gets true ink color, bg color, baseline, and exact size!
-    """
-    try:
-        from google.genai import types
-    except ImportError as exc:
-        raise AIClientError(f"Chưa cài thư viện google-genai: {exc}") from exc
+    """PDFSimpli-style Command Planner for Images & Scanned PDFs (optionally restricted to `roi_box`)."""
+    if roi_box is not None:
+        rx1, ry1, rx2, ry2 = roi_box
+        target_img = full_img.convert("RGB").crop((rx1, ry1, rx2, ry2))
+        roi_offset = (rx1, ry1)
+        roi_size = target_img.size
+    else:
+        target_img = full_img.convert("RGB")
+        roi_offset = (0, 0)
+        roi_size = full_img.size
 
-    img_w, img_h = full_img.size
-    jpeg_bytes, _ = _pil_to_jpeg_bytes(full_img, max_side=1600, quality=92)
+    jpeg_bytes, _ = _pil_to_jpeg_bytes(target_img, max_side=1600, quality=92)
 
     prompt = f"""You are a precision Vietnamese/English Document & Image Editor assistant (like PDFSimpli AI).
 The user gave this editing command for the attached image:
@@ -548,113 +802,25 @@ Return ONLY a valid JSON object with this exact schema:
 
 CRITICAL bounding box rules:
 - `box_2d` MUST be `[ymin, xmin, ymax, xmax]` normalized to integers in `[0, 1000]` (0=top/left, 1000=bottom/right).
-- Wrap `box_2d` tightly around ONLY the exact target text/number/phrase being changed (do NOT include unrelated neighboring columns or table gridlines if avoidable).
-- Preserve exact Vietnamese diacritics and uppercase/lowercase style."""
+- Wrap `box_2d` tightly around ONLY the exact target text/number/phrase being changed."""
 
-    def _invoke(client: Any) -> Any:
-        return client.models.generate_content(
-            model=model,
-            contents=[
-                types.Part.from_bytes(data=jpeg_bytes, mime_type="image/jpeg"),
-                prompt,
-            ],
-            config=types.GenerateContentConfig(
-                temperature=0.1,
-                response_mime_type="application/json",
-            ),
-        )
-
-    response, meta = _run_gemini_with_fallback(
-        api_key,
-        _invoke,
-        operation_label=f"AI Image Command Planner ({model})",
+    data, meta = _run_vision_json_smart(
+        api_keys=api_key,
+        gemini_model=model,
+        prompt=prompt,
+        images_bytes_and_mime=[(jpeg_bytes, "image/jpeg")],
+        backup_cfg=backup_cfg,
+        operation_label="AI Image Command Planner",
     )
-    raw_text = getattr(response, "text", None) or ""
-    if not raw_text:
-        raise AIClientError("AI không trả về kế hoạch chỉnh sửa. Hãy thử diễn đạt lại lệnh cụ thể hơn.")
-
-    try:
-        data = _extract_json_block(raw_text)
-    except Exception as exc:
-        raise AIClientError(f"Không đọc được JSON kế hoạch từ AI: {exc}\n{raw_text[:260]}") from exc
 
     raw_ops = data.get("operations") if isinstance(data.get("operations"), list) else []
-    calibrated_ops: List[Dict[str, Any]] = []
-
-    for op in raw_ops:
-        b2d = op.get("box_2d")
-        if not isinstance(b2d, (list, tuple)) or len(b2d) != 4:
-            continue
-        try:
-            ymin, xmin, ymax, xmax = [float(v) for v in b2d]
-        except Exception:
-            continue
-        x1 = max(0, min(img_w - 2, int(round(xmin * img_w / 1000.0))))
-        y1 = max(0, min(img_h - 2, int(round(ymin * img_h / 1000.0))))
-        x2 = max(x1 + 4, min(img_w, int(round(xmax * img_w / 1000.0))))
-        y2 = max(y1 + 4, min(img_h, int(round(ymax * img_h / 1000.0))))
-        # Add small safety margin (3px) so tight VLM box never clips diacritics
-        box = (max(0, x1 - 3), max(0, y1 - 3), min(img_w, x2 + 3), min(img_h, y2 + 3))
-
-        old_txt = unicodedata.normalize("NFC", str(op.get("old_text", "")))
-        new_txt = unicodedata.normalize("NFC", str(op.get("new_text", "")))
-        action = str(op.get("action", "replace")).lower()
-        if action not in ("replace", "erase"):
-            action = "replace"
-        if action == "erase":
-            new_txt = ""
-
-        mapped_font = map_ai_family_to_font(str(op.get("font_family", "Times New Roman")))
-        is_bold = bool(op.get("bold", False))
-        is_italic = bool(op.get("italic", False))
-
-        # Run exact CV typography measurement inside full-resolution box!
-        cv_info = analyze_box_typography_cv(
-            img=full_img,
-            box=box,
-            known_text=old_txt,
-            font_name=mapped_font,
-            bold=is_bold,
-            italic=is_italic,
-        )
-
-        override_hex = op.get("override_color_hex")
-        text_hex = (
-            str(override_hex).strip()
-            if isinstance(override_hex, str) and re.fullmatch(r"#?[0-9A-Fa-f]{6}", override_hex.strip())
-            else cv_info["text_color_hex"]
-        )
-        if not text_hex.startswith("#"):
-            text_hex = "#" + text_hex
-
-        align = str(op.get("align", cv_info["alignment"])).lower()
-        if align not in ("left", "center", "right"):
-            align = cv_info["alignment"]
-
-        calibrated_ops.append(
-            {
-                "enabled": True,
-                "action": action,
-                "box": box,
-                "ink_box": cv_info["ink_box"],
-                "baseline_y": cv_info["baseline_y"],
-                "old_text": old_txt,
-                "text": new_txt,
-                "font_name": mapped_font,
-                "font_size_px": int(cv_info["font_size_px"]),
-                "bold": is_bold,
-                "italic": is_italic,
-                "text_color_hex": text_hex,
-                "bg_color_hex": cv_info["bg_color_hex"],
-                "align": align,
-                "bg_mode": "stroke_inpaint",
-                "ink_blend": "multiply" if cv_info["est_noise"] >= 1.5 else "normal",
-                "realism_blur": cv_info["est_blur"],
-                "realism_grain": cv_info["est_noise"],
-                "reason": str(op.get("reason", "")),
-                "source": "image+cv",
-            }
-        )
+    calibrated_ops = _calibrate_box2d_ops(
+        raw_ops=raw_ops,
+        full_img=full_img,
+        roi_offset=roi_offset,
+        roi_size=roi_size,
+        source_tag=f"{meta.get('provider', 'gemini')}+cv",
+    )
 
     return {
         "summary": str(data.get("summary", "Đã lập kế hoạch chỉnh sửa")),
@@ -665,15 +831,218 @@ CRITICAL bounding box rules:
     }
 
 
+def scan_regions_on_image_ai(
+    api_key: str | Sequence[str],
+    full_img: Image.Image,
+    roi_box: Optional[Tuple[int, int, int, int]] = None,
+    model: str = "gemini-2.5-flash",
+    backup_cfg: Optional[Dict[str, Any]] = None,
+    max_regions: int = 40,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Scan a whole page or user-selected `roi_box` using Vision AI to discover ALL editable
+    text lines/fields so the user can check which ones they want to change!
+    """
+    if roi_box is not None:
+        rx1, ry1, rx2, ry2 = roi_box
+        target_img = full_img.convert("RGB").crop((rx1, ry1, rx2, ry2))
+        roi_offset = (rx1, ry1)
+        roi_size = target_img.size
+    else:
+        target_img = full_img.convert("RGB")
+        roi_offset = (0, 0)
+        roi_size = full_img.size
+
+    jpeg_bytes, _ = _pil_to_jpeg_bytes(target_img, max_side=1600, quality=92)
+
+    prompt = f"""Scan this document/image and detect up to {max_regions} distinct editable text lines, labels, dates, names, amounts, or table cells in reading order (top-to-bottom, left-to-right).
+Return ONLY a valid JSON object:
+{{
+  "regions": [
+    {{
+      "box_2d": [<ymin>, <xmin>, <ymax>, <xmax>],
+      "old_text": "<exact text inside box_2d preserving Vietnamese diacritics>",
+      "font_family": "<Times New Roman, Arial, Calibri, Cambria, Tahoma, Segoe UI, Roboto, Noto Serif, Noto Sans, serif, sans-serif, or monospace>",
+      "bold": <true or false>,
+      "italic": <true or false>,
+      "align": "<left, center, or right>"
+    }}
+  ]
+}}
+Rules:
+- `box_2d` MUST be `[ymin, xmin, ymax, xmax]` in normalized 0..1000 integers tightly wrapping each text line/cell.
+- Do not overlap boxes unnecessarily; split table columns into separate cells when practical."""
+
+    data, meta = _run_vision_json_smart(
+        api_keys=api_key,
+        gemini_model=model,
+        prompt=prompt,
+        images_bytes_and_mime=[(jpeg_bytes, "image/jpeg")],
+        backup_cfg=backup_cfg,
+        operation_label="AI Region Scanner",
+    )
+
+    raw_regions = data.get("regions") if isinstance(data.get("regions"), list) else []
+    calibrated = _calibrate_box2d_ops(
+        raw_ops=raw_regions[:max_regions],
+        full_img=full_img,
+        roi_offset=roi_offset,
+        roi_size=roi_size,
+        source_tag=f"{meta.get('provider', 'gemini')}_scan",
+    )
+    return calibrated, meta
+
+
+def plan_image_placement_ai(
+    api_key: str | Sequence[str],
+    base_img: Image.Image,
+    overlay_img: Image.Image,
+    command: str = "",
+    roi_box: Optional[Tuple[int, int, int, int]] = None,
+    model: str = "gemini-2.5-flash",
+    backup_cfg: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Propose exact placement position(s) on `base_img` for a pasted/uploaded `overlay_img`
+    (stamp, signature, logo, portrait photo, QR code) based on user's natural command!
+    """
+    img_w, img_h = base_img.size
+    if roi_box is not None:
+        rx1, ry1, rx2, ry2 = roi_box
+        target_doc = base_img.convert("RGB").crop((rx1, ry1, rx2, ry2))
+        roi_offset = (rx1, ry1)
+        roi_size = target_doc.size
+    else:
+        target_doc = base_img.convert("RGB")
+        roi_offset = (0, 0)
+        roi_size = (img_w, img_h)
+
+    doc_jpeg, _ = _pil_to_jpeg_bytes(target_doc, max_side=1400, quality=88)
+    ov_jpeg, _ = _pil_to_jpeg_bytes(overlay_img.convert("RGB"), max_side=640, quality=88)
+
+    user_instr = (
+        command.strip()
+        if command.strip()
+        else "Tự động phân tích ảnh cần ghép (con dấu / chữ ký / logo / ảnh thẻ) và đề xuất 1–3 vị trí phù hợp, tự nhiên nhất trên tài liệu."
+    )
+
+    prompt = f"""You are a smart Document Layout & Graphic Compositing Assistant.
+Image 1 is the main document/photo.
+Image 2 is the overlay image that the user wants to paste/composite onto Image 1 (e.g., red company stamp, handwritten signature, company logo, portrait/ID photo, QR code, or badge).
+
+User instruction:
+\"\"\"{user_instr}\"\"\"
+
+Analyze BOTH images carefully and propose 1 to 3 best placement bounding boxes on Image 1 (ordered from best #1 to alternatives).
+Return ONLY a valid JSON object:
+{{
+  "summary": "<short Vietnamese explanation of the proposed placement>",
+  "auto_remove_bg": <true if Image 2 is a stamp, handwritten signature, or logo on a plain/white paper background that should have its background removed; false if Image 2 is a rectangular photo/portrait/ID photo>,
+  "recommended_blend": "<'multiply' for stamps or ink signatures on light paper so paper grain shows through; 'normal' for opaque logos or photos>",
+  "clean_under": <true ONLY if Image 2 is replacing an existing photo, old stamp, or old logo inside the box; false if stamping/signing over blank space or text>,
+  "placements": [
+    {{
+      "label": "<short Vietnamese label, e.g. 'Vị trí #1: Đóng dấu lên chữ ký Giám đốc'>",
+      "box_2d": [<ymin>, <xmin>, <ymax>, <xmax>],
+      "rotation_deg": <float clockwise degrees, usually 0.0 or slight -3.0..3.0 for realistic stamp>,
+      "opacity_pct": <integer 70..100, e.g. 92 for realistic ink stamp, 100 for sharp logo/photo>,
+      "reason": "<brief Vietnamese explanation>"
+    }}
+  ]
+}}
+
+Rules:
+- `box_2d` MUST be `[ymin, xmin, ymax, xmax]` in normalized 0..1000 integers on Image 1.
+- Respect realistic proportions of Image 2 (for Vietnamese round company stamps, width is typically 14%–22% of an A4 page width and overlaps ~1/3 left of the signer's signature!)."""
+
+    data, meta = _run_vision_json_smart(
+        api_keys=api_key,
+        gemini_model=model,
+        prompt=prompt,
+        images_bytes_and_mime=[(doc_jpeg, "image/jpeg"), (ov_jpeg, "image/jpeg")],
+        backup_cfg=backup_cfg,
+        operation_label="AI Image Placement Planner",
+    )
+
+    ox, oy = roi_offset
+    rw, rh = roi_size
+    placements_out: List[Dict[str, Any]] = []
+    raw_places = data.get("placements") if isinstance(data.get("placements"), list) else []
+
+    for idx, pl in enumerate(raw_places[:3], start=1):
+        b2d = pl.get("box_2d")
+        if not isinstance(b2d, (list, tuple)) or len(b2d) != 4:
+            continue
+        try:
+            ymin, xmin, ymax, xmax = [float(v) for v in b2d]
+        except Exception:
+            continue
+        x1 = max(0, min(img_w - 8, ox + int(round(xmin * rw / 1000.0))))
+        y1 = max(0, min(img_h - 8, oy + int(round(ymin * rh / 1000.0))))
+        x2 = max(x1 + 16, min(img_w, ox + int(round(xmax * rw / 1000.0))))
+        y2 = max(y1 + 16, min(img_h, oy + int(round(ymax * rh / 1000.0))))
+        cx = (x1 + x2) // 2
+        cy = (y1 + y2) // 2
+        tw = max(24, x2 - x1)
+        try:
+            rot = max(-180.0, min(180.0, float(pl.get("rotation_deg", 0.0))))
+        except Exception:
+            rot = 0.0
+        try:
+            op_pct = max(10, min(100, int(round(float(pl.get("opacity_pct", 95))))))
+        except Exception:
+            op_pct = 95
+
+        placements_out.append(
+            {
+                "label": str(pl.get("label") or f"Vị trí đề xuất #{idx}"),
+                "box": (x1, y1, x2, y2),
+                "center_x": cx,
+                "center_y": cy,
+                "target_width": tw,
+                "rotation_deg": round(rot, 1),
+                "opacity_pct": op_pct,
+                "reason": str(pl.get("reason", "")),
+            }
+        )
+
+    if not placements_out:
+        # Sensible center-of-ROI fallback
+        cx = ox + rw // 2
+        cy = oy + rh // 2
+        tw = max(48, int(rw * 0.2))
+        placements_out.append(
+            {
+                "label": "Vị trí mặc định (giữa vùng)",
+                "box": (max(0, cx - tw // 2), max(0, cy - tw // 2), min(img_w, cx + tw // 2), min(img_h, cy + tw // 2)),
+                "center_x": cx,
+                "center_y": cy,
+                "target_width": tw,
+                "rotation_deg": 0.0,
+                "opacity_pct": 95,
+                "reason": "Đặt tạm ở giữa khung để bạn tự tinh chỉnh.",
+            }
+        )
+
+    blend = str(data.get("recommended_blend", "multiply")).lower()
+    if blend not in ("normal", "multiply"):
+        blend = "normal"
+
+    return {
+        "summary": str(data.get("summary", "Đã đề xuất vị trí ghép ảnh phù hợp.")),
+        "auto_remove_bg": bool(data.get("auto_remove_bg", True)),
+        "recommended_blend": blend,
+        "clean_under": bool(data.get("clean_under", False)),
+        "placements": placements_out,
+        "_meta": meta,
+    }
+
+
 def execute_visual_command_gemini(
     api_key: str | Sequence[str],
     original_img: Image.Image,
     instruction: str,
     model: str = "gemini-2.5-flash-image",
 ) -> Tuple[Image.Image, Dict[str, Any]]:
-    """Execute a natural-language visual edit command directly via Gemini Image Edit model
-    (ideal for removing stamps/watermarks, brightening/cleaning scanned paper, removing stains).
-    """
+    """Execute a natural-language visual edit command via Gemini Image Edit (with multi-model fallback)."""
     try:
         from google.genai import types
     except ImportError as exc:
@@ -698,9 +1067,9 @@ def execute_visual_command_gemini(
         "Return ONLY the edited image."
     )
 
-    def _invoke(client: Any) -> Any:
+    def _invoke(client: Any, mdl: str) -> Any:
         return client.models.generate_content(
-            model=model,
+            model=mdl,
             contents=[
                 types.Part.from_bytes(data=orig_png, mime_type="image/png"),
                 prompt,
@@ -711,9 +1080,11 @@ def execute_visual_command_gemini(
         )
 
     response, meta = _run_gemini_with_fallback(
-        api_key,
-        _invoke,
-        operation_label=f"Gemini Visual Command ({model})",
+        api_keys=api_key,
+        call_fn=_invoke,
+        primary_model=model,
+        fallback_models=GEMINI_IMAGE_FALLBACK_ORDER,
+        operation_label="Gemini Visual Command",
     )
 
     out_img: Optional[Image.Image] = None
@@ -731,7 +1102,7 @@ def execute_visual_command_gemini(
 
     if out_img is None:
         msg = getattr(response, "text", "") or "Model không trả về ảnh đầu ra."
-        raise AIClientError(f"Gemini ({model}) không trả về ảnh đã xử lý. Chi tiết: {msg[:250]}")
+        raise AIClientError(f"Gemini không trả về ảnh đã xử lý. Chi tiết: {msg[:250]}")
 
     if out_img.size != orig_rgb.size:
         out_img = out_img.resize(orig_rgb.size, Image.Resampling.LANCZOS)
@@ -747,9 +1118,7 @@ def inpaint_with_gemini(
     feather_px: int = 5,
     return_meta: bool = False,
 ) -> Image.Image | Tuple[Image.Image, Dict[str, Any]]:
-    """Use Gemini native image-editing model (with multi-key fallback & sub-pixel seam alignment)
-    to erase masked content cleanly.
-    """
+    """Gemini Image Inpainting with automatic multi-model + multi-key fallback & seam alignment."""
     try:
         from google.genai import types
     except ImportError as exc:
@@ -782,9 +1151,9 @@ def inpaint_with_gemini(
         f"{extra_hint}"
     )
 
-    def _invoke(client: Any) -> Any:
+    def _invoke(client: Any, mdl: str) -> Any:
         return client.models.generate_content(
-            model=model,
+            model=mdl,
             contents=[
                 types.Part.from_bytes(data=orig_png, mime_type="image/png"),
                 types.Part.from_bytes(data=guide_png, mime_type="image/png"),
@@ -796,9 +1165,11 @@ def inpaint_with_gemini(
         )
 
     response, meta = _run_gemini_with_fallback(
-        api_key,
-        _invoke,
-        operation_label=f"Gemini Inpainting ({model})",
+        api_keys=api_key,
+        call_fn=_invoke,
+        primary_model=model,
+        fallback_models=GEMINI_IMAGE_FALLBACK_ORDER,
+        operation_label="Gemini Inpainting",
     )
 
     out_img: Optional[Image.Image] = None
@@ -816,12 +1187,8 @@ def inpaint_with_gemini(
 
     if out_img is None:
         msg = getattr(response, "text", "") or "Model không trả về ảnh đầu ra."
-        raise AIClientError(
-            f"Gemini ({model}) không trả về ảnh đã xử lý. Hãy chọn model hỗ trợ xuất ảnh "
-            f"(như `gemini-2.5-flash-image` hoặc `gemini-3.1-flash-image`). Chi tiết: {msg[:250]}"
-        )
+        raise AIClientError(f"Gemini không trả về ảnh đã xử lý. Chi tiết: {msg[:250]}")
 
-    # Sub-pixel phase-correlation seam alignment + border color matching!
     blended_crop = blend_inpainted_region(
         crop_img,
         out_img,
@@ -836,13 +1203,59 @@ def inpaint_with_gemini(
     return result
 
 
+def inpaint_with_cloudflare(
+    account_id: str,
+    api_token: str,
+    original_img: Image.Image,
+    mask_img: Image.Image,
+    custom_prompt: str = "",
+    feather_px: int = 5,
+) -> Image.Image:
+    """Free-tier Cloudflare Workers AI Stable Diffusion Inpainting (10,000 free neurons/day)."""
+    acc = (account_id or "").strip()
+    tok = (api_token or "").strip()
+    if not acc or not tok:
+        raise AIClientError("Vui lòng nhập Cloudflare Account ID và API Token ở mục AI Dự phòng trong Sidebar.")
+
+    crop_box, crop_img, crop_mask = _compute_context_crop(original_img, mask_img)
+    # SD 1.5 inpainting works best around 512..768px square/multiples of 8
+    max_side = 768
+    scale = min(max_side / max(1, crop_img.width), max_side / max(1, crop_img.height), 1.0)
+    sw = max(64, int(round(crop_img.width * scale / 8.0)) * 8)
+    sh = max(64, int(round(crop_img.height * scale / 8.0)) * 8)
+    send_img = crop_img.resize((sw, sh), Image.Resampling.LANCZOS)
+    send_mask = crop_mask.resize((sw, sh), Image.Resampling.NEAREST)
+
+    prompt_text = (
+        custom_prompt.strip()
+        if custom_prompt.strip()
+        else "clean seamless natural paper background matching surrounding texture, remove object completely"
+    )
+    url = f"https://api.cloudflare.com/client/v4/accounts/{acc}/ai/run/@cf/runwayml/stable-diffusion-v1-5-inpainting"
+    headers = {"Authorization": f"Bearer {tok}", "Content-Type": "application/json"}
+    body = {
+        "prompt": prompt_text,
+        "image": list(_pil_to_png_bytes(send_img)),
+        "mask": list(_pil_to_png_bytes(send_mask)),
+        "num_steps": 20,
+    }
+    resp = requests.post(url, headers=headers, json=body, timeout=90)
+    if resp.status_code != 200:
+        raise AIClientError(f"Lỗi Cloudflare Workers AI (HTTP {resp.status_code}): {resp.text[:240]}")
+
+    out_img = Image.open(io.BytesIO(resp.content)).convert("RGB")
+    blended_crop = blend_inpainted_region(crop_img, out_img, crop_mask, feather_px=feather_px, align_seam=True)
+    result = original_img.convert("RGB").copy()
+    result.paste(blended_crop, (crop_box[0], crop_box[1]))
+    return result
+
+
 def _run_replicate_prediction(
     api_key: str,
     model_slug: str,
     payload_input: Dict[str, Any],
     timeout_sec: int = 120,
 ) -> Any:
-    """Execute a Replicate prediction via REST API v1 and return its output."""
     if not api_key or not api_key.strip():
         raise AIClientError("Vui lòng nhập Replicate API Key ở Sidebar trước khi gọi Replicate.")
 
@@ -910,7 +1323,6 @@ def _run_replicate_prediction(
 
 
 def _download_replicate_image(output: Any) -> Image.Image:
-    """Download image returned by Replicate output (URL string or list of URLs)."""
     url = output[0] if isinstance(output, list) and output else output
     if not isinstance(url, str) or not url.startswith("http"):
         raise AIClientError(f"Đầu ra Replicate không phải URL ảnh hợp lệ: {output}")
@@ -928,7 +1340,6 @@ def inpaint_with_replicate(
     custom_prompt: str = "",
     feather_px: int = 5,
 ) -> Image.Image:
-    """Run Inpainting on Replicate (LaMa / Flux Fill / SDXL Inpainting) and blend cleanly."""
     crop_box, crop_img, crop_mask = _compute_context_crop(original_img, mask_img)
 
     max_side = 1536
@@ -953,11 +1364,7 @@ def inpaint_with_replicate(
             if custom_prompt.strip()
             else "clean seamless natural background texture matching surroundings, remove object completely, photorealistic"
         )
-        payload = {
-            "image": img_uri,
-            "mask": mask_uri,
-            "prompt": prompt_text,
-        }
+        payload = {"image": img_uri, "mask": mask_uri, "prompt": prompt_text}
 
     output = _run_replicate_prediction(api_key, model_slug, payload)
     out_img = _download_replicate_image(output).convert("RGB")
@@ -973,7 +1380,6 @@ def remove_bg_with_replicate(
     img: Image.Image,
     model_slug: str = "lucataco/remove-bg",
 ) -> Image.Image:
-    """Remove background using a Replicate RMBG model and return an RGBA image."""
     payload = {"image": _pil_to_data_uri(img.convert("RGB"))}
     output = _run_replicate_prediction(api_key, model_slug, payload)
     return _download_replicate_image(output).convert("RGBA")
