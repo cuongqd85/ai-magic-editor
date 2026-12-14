@@ -25,7 +25,16 @@ import numpy as np
 import requests
 from PIL import Image
 
-from core.config_store import mask_api_key, normalize_key_list
+from core.config_store import (
+    GITHUB_MODELS_BASE_URL,
+    GITHUB_VISION_MODELS,
+    GROQ_BASE_URL,
+    GROQ_VISION_MODELS,
+    OPENROUTER_BASE_URL,
+    OPENROUTER_VISION_MODELS,
+    mask_api_key,
+    normalize_key_list,
+)
 from core.fonts import map_ai_family_to_font
 from core.image_ops import analyze_box_typography_cv, blend_inpainted_region
 
@@ -265,6 +274,42 @@ def _call_openai_compat_vision(
     return txt, meta
 
 
+def _run_openai_provider_with_model_fallback(
+    provider_id: str,
+    provider_label: str,
+    api_key: str,
+    base_url: str,
+    primary_model: str,
+    fallback_models: Sequence[str],
+    prompt: str,
+    image_data_uris: Sequence[str],
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    models = _build_model_chain(primary_model, fallback_models)
+    errors: List[str] = []
+    for idx, mdl in enumerate(models):
+        try:
+            raw_txt, meta = _call_openai_compat_vision(
+                api_key=api_key,
+                base_url=base_url,
+                model=mdl,
+                prompt=prompt,
+                image_data_uris=image_data_uris,
+                expect_json=True,
+            )
+            data = _extract_json_block(raw_txt)
+            meta["provider"] = provider_id
+            meta["provider_label"] = provider_label
+            meta["model_fallback_triggered"] = idx > 0
+            return data, meta
+        except Exception as exc:
+            errors.append(f"{mdl}: {str(exc)[:110]}")
+            # Auth error -> no point trying other models on the same provider
+            if any(code in str(exc) for code in ("HTTP 401", "HTTP 403")):
+                break
+            continue
+    raise AIClientError(f"{provider_label}: {' | '.join(errors[-3:])}")
+
+
 def _run_vision_json_smart(
     api_keys: str | Sequence[str],
     gemini_model: str,
@@ -273,19 +318,32 @@ def _run_vision_json_smart(
     backup_cfg: Optional[Dict[str, Any]] = None,
     operation_label: str = "AI Vision",
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    """Unified smart Vision JSON executor:
-    Supports:
-    - `auto`: Gemini (multi-model + multi-key fallback) -> automatic failover to Backup OpenAI-compat Vision!
-    - `backup_first`: Backup OpenAI-compat Vision -> failover to Gemini!
-    - `gemini_only`: Gemini (multi-model + multi-key fallback) only.
+    """Unified multi-provider Vision JSON executor supporting BOTH:
+    - Direct user selection: `gemini` | `github` | `openrouter` | `groq` | `custom`
+    - Automatic full failover chain (`auto`):
+      Gemini (multi-model/key) -> GitHub Models (GPT-4o/4.1) -> OpenRouter (Qwen-VL/Mistral :free) -> Groq -> Custom!
     """
     bcfg = backup_cfg or {}
-    mode = str(bcfg.get("vision_provider_mode", "auto")).lower()
-    backup_key = str(bcfg.get("backup_vision_api_key", "")).strip()
-    backup_url = str(bcfg.get("backup_vision_base_url", "https://models.github.ai/inference")).strip()
-    backup_model = str(bcfg.get("backup_vision_model", "openai/gpt-4o")).strip()
+    mode = str(bcfg.get("vision_provider_mode", "auto")).strip().lower()
+
     has_gemini = bool(normalize_key_list(api_keys))
-    has_backup = bool(backup_key and backup_model)
+    gh_key = str(bcfg.get("github_models_key", "")).strip()
+    gh_model = str(bcfg.get("github_models_model", "openai/gpt-4o")).strip() or "openai/gpt-4o"
+    or_key = str(bcfg.get("openrouter_api_key", "")).strip()
+    or_model = str(bcfg.get("openrouter_model", "qwen/qwen2.5-vl-72b-instruct:free")).strip() or "qwen/qwen2.5-vl-72b-instruct:free"
+    gq_key = str(bcfg.get("groq_api_key", "")).strip()
+    gq_model = str(bcfg.get("groq_model", "meta-llama/llama-4-scout-17b-16e-instruct")).strip() or "meta-llama/llama-4-scout-17b-16e-instruct"
+    cu_key = str(bcfg.get("custom_vision_api_key", "")).strip()
+    cu_url = str(bcfg.get("custom_vision_base_url", "")).strip()
+    cu_model = str(bcfg.get("custom_vision_model", "")).strip()
+
+    uris_cache: Optional[List[str]] = None
+
+    def _get_uris() -> List[str]:
+        nonlocal uris_cache
+        if uris_cache is None:
+            uris_cache = [_bytes_to_data_uri(raw, mime) for raw, mime in images_bytes_and_mime]
+        return uris_cache
 
     def _run_gemini() -> Tuple[Dict[str, Any], Dict[str, Any]]:
         try:
@@ -316,45 +374,107 @@ def _run_vision_json_smart(
         raw_txt = getattr(resp, "text", None) or ""
         if not raw_txt:
             raise AIClientError("Gemini không trả về dữ liệu văn bản.")
+        meta["provider_label"] = "Gemini"
         return _extract_json_block(raw_txt), meta
 
-    def _run_backup() -> Tuple[Dict[str, Any], Dict[str, Any]]:
-        uris = [_bytes_to_data_uri(raw, mime) for raw, mime in images_bytes_and_mime]
-        raw_txt, meta = _call_openai_compat_vision(
-            api_key=backup_key,
-            base_url=backup_url,
-            model=backup_model,
+    def _run_github() -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        if not gh_key:
+            raise AIClientError("Chưa nhập GitHub Models Key (Fine-grained PAT quyền Models: Read-only).")
+        return _run_openai_provider_with_model_fallback(
+            provider_id="github",
+            provider_label="GitHub Models",
+            api_key=gh_key,
+            base_url=GITHUB_MODELS_BASE_URL,
+            primary_model=gh_model,
+            fallback_models=GITHUB_VISION_MODELS,
             prompt=prompt,
-            image_data_uris=uris,
-            expect_json=True,
+            image_data_uris=_get_uris(),
         )
-        return _extract_json_block(raw_txt), meta
 
-    if mode == "backup_first" and has_backup:
-        try:
-            return _run_backup()
-        except Exception as b_err:
-            if has_gemini:
-                return _run_gemini()
-            raise AIClientError(f"Lỗi {operation_label} trên Backup Vision: {b_err}") from b_err
+    def _run_openrouter() -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        if not or_key:
+            raise AIClientError("Chưa nhập OpenRouter API Key (lấy miễn phí tại openrouter.ai/keys).")
+        return _run_openai_provider_with_model_fallback(
+            provider_id="openrouter",
+            provider_label="OpenRouter",
+            api_key=or_key,
+            base_url=OPENROUTER_BASE_URL,
+            primary_model=or_model,
+            fallback_models=OPENROUTER_VISION_MODELS,
+            prompt=prompt,
+            image_data_uris=_get_uris(),
+        )
 
+    def _run_groq() -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        if not gq_key:
+            raise AIClientError("Chưa nhập Groq API Key.")
+        return _run_openai_provider_with_model_fallback(
+            provider_id="groq",
+            provider_label="Groq",
+            api_key=gq_key,
+            base_url=GROQ_BASE_URL,
+            primary_model=gq_model,
+            fallback_models=GROQ_VISION_MODELS,
+            prompt=prompt,
+            image_data_uris=_get_uris(),
+        )
+
+    def _run_custom() -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        if not (cu_key and cu_url and cu_model):
+            raise AIClientError("Chưa cấu hình đầy đủ Custom Vision API (Key, Base URL, Model).")
+        return _run_openai_provider_with_model_fallback(
+            provider_id="custom",
+            provider_label="Custom Vision",
+            api_key=cu_key,
+            base_url=cu_url,
+            primary_model=cu_model,
+            fallback_models=(),
+            prompt=prompt,
+            image_data_uris=_get_uris(),
+        )
+
+    # Direct single-provider choice by user
+    direct_map: Dict[str, Callable[[], Tuple[Dict[str, Any], Dict[str, Any]]]] = {
+        "gemini": _run_gemini,
+        "github": _run_github,
+        "openrouter": _run_openrouter,
+        "groq": _run_groq,
+        "custom": _run_custom,
+    }
+    if mode in direct_map:
+        return direct_map[mode]()
+
+    # Automatic failover chain: Gemini -> GitHub Models -> OpenRouter -> Groq -> Custom
+    candidates: List[Tuple[str, Callable[[], Tuple[Dict[str, Any], Dict[str, Any]]]]] = []
     if has_gemini:
+        candidates.append(("Gemini", _run_gemini))
+    if gh_key:
+        candidates.append(("GitHub Models", _run_github))
+    if or_key:
+        candidates.append(("OpenRouter", _run_openrouter))
+    if gq_key:
+        candidates.append(("Groq", _run_groq))
+    if cu_key and cu_url and cu_model:
+        candidates.append(("Custom", _run_custom))
+
+    if not candidates:
+        raise AIClientError(
+            "Chưa có API Key nào (Gemini, GitHub Models, OpenRouter hoặc Groq). Vui lòng nhập ít nhất 1 Key ở Sidebar."
+        )
+
+    errs: List[str] = []
+    for idx_p, (label, runner) in enumerate(candidates):
         try:
-            return _run_gemini()
-        except Exception as g_err:
-            if mode != "gemini_only" and has_backup:
-                data, b_meta = _run_backup()
-                b_meta["fallback_reason"] = str(g_err)[:140]
-                return data, b_meta
-            raise
+            data, meta = runner()
+            if idx_p > 0:
+                meta["provider_fallback_triggered"] = True
+                meta["fallback_triggered"] = True
+            return data, meta
+        except Exception as exc:
+            errs.append(f"[{label}] {str(exc)[:140]}")
+            continue
 
-    if has_backup:
-        return _run_backup()
-
-    raise AIClientError(
-        "Chưa có API Key nào (Gemini hoặc Backup GitHub Models / OpenRouter / Groq). "
-        "Vui lòng nhập Key ở Sidebar."
-    )
+    raise AIClientError(f"Lỗi {operation_label} trên toàn bộ {len(candidates)} nhà cung cấp: {' || '.join(errs)}")
 
 
 def test_gemini_keys(

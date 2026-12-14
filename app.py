@@ -37,7 +37,12 @@ from core.command_engine import (
     resolve_pdf_command_operations,
 )
 from core.config_store import (
-    BACKUP_VISION_PRESETS,
+    GITHUB_MODELS_BASE_URL,
+    GITHUB_VISION_MODELS,
+    GROQ_BASE_URL,
+    GROQ_VISION_MODELS,
+    OPENROUTER_BASE_URL,
+    OPENROUTER_VISION_MODELS,
     clear_keys,
     is_cloud_environment,
     load_config_with_sources,
@@ -785,56 +790,68 @@ with st.sidebar:
                         else:
                             st.error(f"Key {res['index']} (`{res['masked']}`): {res['detail']}")
 
-    # --- 1b. Free Backup Vision AI (GitHub Models / OpenRouter / Groq) + Cloudflare Inpainting ---
-    bk_src = key_sources.get("backup_vision_api_key", "none")
+    # --- 1b. Dedicated Free Backup Vision Providers: GitHub Models + OpenRouter + Groq + Cloudflare ---
+    gh_src = key_sources.get("github_models_key", "none")
+    or_src = key_sources.get("openrouter_api_key", "none")
+    gq_src = key_sources.get("groq_api_key", "none")
     cf_src = key_sources.get("cloudflare_api_token", "none")
-    with st.expander("🛡️ AI Dự phòng Miễn phí (GitHub / OpenRouter / Groq / Cloudflare)", expanded=False):
+
+    with st.expander("🛡️ AI Miễn phí: GitHub Models & OpenRouter (+ Groq / Cloudflare)", expanded=False):
         st.caption(
-            "Tự động chạy thay thế ngay khi Gemini bị quá tải **503** hoặc hết quota **429** "
-            "(hoặc chọn làm AI chính)."
+            "Có thể nhập **cả GitHub Models lẫn OpenRouter cùng lúc** để app **tự động dự phòng dây chuyền** "
+            "(Gemini → GitHub → OpenRouter) hoặc chọn trực tiếp ngay trên thanh công cụ!"
         )
-        preset_names = list(BACKUP_VISION_PRESETS.keys())
-        cur_preset = cfg.get("backup_vision_preset", preset_names[0])
-        if cur_preset not in preset_names:
-            cur_preset = preset_names[0]
-        sel_preset = st.selectbox("Nhà cung cấp Vision dự phòng", preset_names, index=preset_names.index(cur_preset))
-        preset_info = BACKUP_VISION_PRESETS[sel_preset]
-        st.caption(f"💡 {preset_info['help']}")
 
-        if bk_src == "secrets":
-            st.caption("☁️ **Backup Vision Key:** Đang lấy từ `st.secrets`.")
-        bk_key_in = st.text_input(
-            "API Key dự phòng",
-            value="" if bk_src == "secrets" else cfg.get("backup_vision_api_key", ""),
+        # 1) GitHub Models
+        st.markdown("**🐙 1. GitHub Models (GPT-4o / GPT-4.1 Miễn phí)**")
+        if gh_src == "secrets":
+            st.caption("☁️ Đang lấy `GITHUB_MODELS_KEY` từ `st.secrets`.")
+        gh_key_in = st.text_input(
+            "GitHub Models Key (Fine-grained PAT chỉ cấp quyền Models: Read)",
+            value="" if gh_src == "secrets" else cfg.get("github_models_key", ""),
             type="password",
-            placeholder="Đang dùng từ Secrets" if bk_src == "secrets" else preset_info["placeholder"],
+            placeholder="Đang dùng từ Secrets" if gh_src == "secrets" else "github_pat_...",
+            help="Tạo miễn phí tại github.com/settings/personal-access-tokens/new → bật duy nhất quyền Models: Read-only.",
         )
-        preset_changed = sel_preset != cur_preset
-        bk_url_in = st.text_input(
-            "Base URL",
-            value=preset_info["base_url"] if preset_changed else cfg.get("backup_vision_base_url", preset_info["base_url"]),
-        )
-        bk_model_in = st.text_input(
-            "Tên Model Vision",
-            value=preset_info["default_model"] if preset_changed else cfg.get("backup_vision_model", preset_info["default_model"]),
-        )
-        mode_labels = {
-            "auto": "Tự động (Gemini → Dự phòng khi 503/429)",
-            "backup_first": "Ưu tiên Dự phòng trước (GitHub/OpenRouter/Groq)",
-            "gemini_only": "Chỉ dùng Gemini",
-        }
-        mode_keys = list(mode_labels.keys())
-        cur_vmode = cfg.get("vision_provider_mode", "auto")
-        if cur_vmode not in mode_keys:
-            cur_vmode = "auto"
-        sel_vmode = st.selectbox(
-            "Thứ tự ưu tiên AI Vision",
-            mode_keys,
-            index=mode_keys.index(cur_vmode),
-            format_func=lambda k: mode_labels[k],
-        )
+        gh_models_list = list(GITHUB_VISION_MODELS)
+        cur_gh_m = cfg.get("github_models_model", gh_models_list[0])
+        if cur_gh_m not in gh_models_list:
+            gh_models_list.insert(0, cur_gh_m)
+        gh_model_in = st.selectbox("Model GitHub", gh_models_list, index=gh_models_list.index(cur_gh_m))
 
-        st.markdown("**Cloudflare Workers AI (Xóa vật thể Free 10k/ngày)**")
+        # 2) OpenRouter
+        st.markdown("**🌐 2. OpenRouter (Qwen-VL / Mistral / Gemma `:free`)**")
+        if or_src == "secrets":
+            st.caption("☁️ Đang lấy `OPENROUTER_API_KEY` từ `st.secrets`.")
+        or_key_in = st.text_input(
+            "OpenRouter API Key (Miễn phí không cần thẻ)",
+            value="" if or_src == "secrets" else cfg.get("openrouter_api_key", ""),
+            type="password",
+            placeholder="Đang dùng từ Secrets" if or_src == "secrets" else "sk-or-v1-...",
+            help="Lấy miễn phí 1 click tại openrouter.ai/keys.",
+        )
+        or_models_list = list(OPENROUTER_VISION_MODELS)
+        cur_or_m = cfg.get("openrouter_model", or_models_list[0])
+        if cur_or_m not in or_models_list:
+            or_models_list.insert(0, cur_or_m)
+        or_model_in = st.selectbox("Model OpenRouter", or_models_list, index=or_models_list.index(cur_or_m))
+
+        # 3) Groq (Optional)
+        st.markdown("**🚀 3. Groq Vision (Tùy chọn — siêu nhanh Free)**")
+        gq_key_in = st.text_input(
+            "Groq API Key",
+            value="" if gq_src == "secrets" else cfg.get("groq_api_key", ""),
+            type="password",
+            placeholder="Đang dùng từ Secrets" if gq_src == "secrets" else "gsk_...",
+        )
+        gq_models_list = list(GROQ_VISION_MODELS)
+        cur_gq_m = cfg.get("groq_model", gq_models_list[0])
+        if cur_gq_m not in gq_models_list:
+            gq_models_list.insert(0, cur_gq_m)
+        gq_model_in = st.selectbox("Model Groq", gq_models_list, index=gq_models_list.index(cur_gq_m))
+
+        # 4) Cloudflare Workers AI (Free Inpainting)
+        st.markdown("**☁️ 4. Cloudflare Workers AI (Xóa vật thể Free 10k/ngày)**")
         cf_acc_in = st.text_input(
             "Cloudflare Account ID",
             value=cfg.get("cloudflare_account_id", ""),
@@ -847,42 +864,52 @@ with st.sidebar:
             placeholder="Đang dùng từ Secrets" if cf_src == "secrets" else "Token Workers AI...",
         )
 
-        bc1, bc2 = st.columns(2)
-        if bc1.button("💾 Lưu AI Dự phòng", width="stretch", type="primary"):
-            eff_bk_key = bk_key_in.strip() or (cfg.get("backup_vision_api_key", "") if bk_src == "secrets" else "")
-            eff_cf_tok = cf_tok_in.strip() or (cfg.get("cloudflare_api_token", "") if cf_src == "secrets" else "")
+        if st.button("💾 Lưu tất cả Key dự phòng", width="stretch", type="primary"):
+            eff_gh = gh_key_in.strip() or (cfg.get("github_models_key", "") if gh_src == "secrets" else "")
+            eff_or = or_key_in.strip() or (cfg.get("openrouter_api_key", "") if or_src == "secrets" else "")
+            eff_gq = gq_key_in.strip() or (cfg.get("groq_api_key", "") if gq_src == "secrets" else "")
+            eff_cf = cf_tok_in.strip() or (cfg.get("cloudflare_api_token", "") if cf_src == "secrets" else "")
             upd_cfg = dict(cfg)
             upd_cfg.update(
                 {
-                    "vision_provider_mode": sel_vmode,
-                    "backup_vision_preset": sel_preset,
-                    "backup_vision_api_key": eff_bk_key,
-                    "backup_vision_base_url": bk_url_in.strip() or preset_info["base_url"],
-                    "backup_vision_model": bk_model_in.strip() or preset_info["default_model"],
+                    "github_models_key": eff_gh,
+                    "github_models_model": gh_model_in,
+                    "openrouter_api_key": eff_or,
+                    "openrouter_model": or_model_in,
+                    "groq_api_key": eff_gq,
+                    "groq_model": gq_model_in,
                     "cloudflare_account_id": cf_acc_in.strip(),
-                    "cloudflare_api_token": eff_cf_tok,
+                    "cloudflare_api_token": eff_cf,
                 }
             )
             st.session_state.config = upd_cfg
             cfg = upd_cfg
-            if bk_key_in.strip():
-                st.session_state.key_sources["backup_vision_api_key"] = "session" if on_cloud else "local"
+            src_tag = "session" if on_cloud else "local"
+            if gh_key_in.strip():
+                st.session_state.key_sources["github_models_key"] = src_tag
+            if or_key_in.strip():
+                st.session_state.key_sources["openrouter_api_key"] = src_tag
+            if gq_key_in.strip():
+                st.session_state.key_sources["groq_api_key"] = src_tag
             if cf_tok_in.strip():
-                st.session_state.key_sources["cloudflare_api_token"] = "session" if on_cloud else "local"
+                st.session_state.key_sources["cloudflare_api_token"] = src_tag
             if on_cloud:
-                st.success("Đã áp dụng cấu hình AI Dự phòng cho phiên này!")
+                st.success("Đã áp dụng các Key dự phòng cho phiên hiện tại!")
             else:
                 _, m_bk = save_config(upd_cfg)
                 st.success(m_bk)
 
-        if bc2.button("🧪 Test Key dự phòng", width="stretch"):
-            test_k = bk_key_in.strip() or cfg.get("backup_vision_api_key", "")
-            with st.spinner(f"Đang kiểm tra `{bk_model_in}`..."):
-                ok_bk, det_bk = test_backup_vision_key(test_k, bk_url_in, bk_model_in)
-                if ok_bk:
-                    st.success(det_bk)
-                else:
-                    st.error(det_bk)
+        tc1, tc2 = st.columns(2)
+        if tc1.button("🧪 Test GitHub", width="stretch"):
+            tk = gh_key_in.strip() or cfg.get("github_models_key", "")
+            with st.spinner(f"Đang kiểm tra GitHub `{gh_model_in}`..."):
+                ok_t, det_t = test_backup_vision_key(tk, GITHUB_MODELS_BASE_URL, gh_model_in)
+                (st.success if ok_t else st.error)(det_t)
+        if tc2.button("🧪 Test OpenRouter", width="stretch"):
+            tk = or_key_in.strip() or cfg.get("openrouter_api_key", "")
+            with st.spinner(f"Đang kiểm tra OpenRouter `{or_model_in}`..."):
+                ok_t, det_t = test_backup_vision_key(tk, OPENROUTER_BASE_URL, or_model_in)
+                (st.success if ok_t else st.error)(det_t)
 
     st.divider()
 
@@ -1035,24 +1062,32 @@ with st.sidebar:
 # ---------------------------------------------------------------------------
 gemini_keys_active = normalize_key_list(cfg.get("gemini_api_keys") or cfg.get("gemini_api_key"))
 gemini_ok = bool(gemini_keys_active)
-backup_vision_ok = bool(str(cfg.get("backup_vision_api_key", "")).strip())
+github_ok = bool(str(cfg.get("github_models_key", "")).strip())
+openrouter_ok = bool(str(cfg.get("openrouter_api_key", "")).strip())
+groq_ok = bool(str(cfg.get("groq_api_key", "")).strip())
 cloudflare_ok = bool(str(cfg.get("cloudflare_account_id", "")).strip() and str(cfg.get("cloudflare_api_token", "")).strip())
 replicate_ok = bool(cfg.get("replicate_api_key"))
+
 gemini_badge_text = (
-    f"✅ Gemini API ({len(gemini_keys_active)} Keys • Auto-Fallback)"
+    f"✅ Gemini ({len(gemini_keys_active)} Keys)"
     if len(gemini_keys_active) > 1
-    else ("✅ Gemini API sẵn sàng" if gemini_ok else "⚠️ Chưa nhập Gemini Key")
+    else ("✅ Gemini" if gemini_ok else "⚠️ Chưa có Gemini Key")
 )
-backup_badge_html = (
-    f'<span class="status-pill pill-ok">🛡️ Dự phòng: {str(cfg.get("backup_vision_model", ""))[:22]}</span>'
-    if backup_vision_ok
-    else ""
-)
+extra_pills = []
+if github_ok:
+    extra_pills.append('<span class="status-pill pill-ok">🐙 GitHub Models (Free)</span>')
+if openrouter_ok:
+    extra_pills.append('<span class="status-pill pill-ok">🌐 OpenRouter (Free)</span>')
+if groq_ok:
+    extra_pills.append('<span class="status-pill pill-ok">🚀 Groq (Free)</span>')
+if cloudflare_ok:
+    extra_pills.append('<span class="status-pill pill-ok">☁️ Cloudflare Inpaint</span>')
+elif replicate_ok:
+    extra_pills.append('<span class="status-pill pill-ok">✅ Replicate API</span>')
+
 badges_html = (
     f'<span class="status-pill {"pill-ok" if gemini_ok else "pill-warn"}">{gemini_badge_text}</span>'
-    f"{backup_badge_html}"
-    f'<span class="status-pill {"pill-ok" if (replicate_ok or cloudflare_ok) else "pill-info"}">'
-    f'{"✅ Cloudflare Inpaint" if cloudflare_ok else ("✅ Replicate API" if replicate_ok else "ℹ️ Inpaint Dự phòng")}</span>'
+    + "".join(extra_pills)
 )
 
 st.markdown(
@@ -1107,14 +1142,43 @@ MODES = [
     "🎨 Hút màu & Vẽ hình",
 ]
 cur_mode = st.session_state.active_mode if st.session_state.active_mode in MODES else MODES[0]
-selected_mode = st.radio(
-    "Chế độ làm việc",
-    MODES,
-    index=MODES.index(cur_mode),
-    horizontal=True,
-    label_visibility="collapsed",
-)
+ms_col1, ms_col2 = st.columns([2.25, 1.0], gap="small")
+with ms_col1:
+    selected_mode = st.radio(
+        "Chế độ làm việc",
+        MODES,
+        index=MODES.index(cur_mode),
+        horizontal=True,
+        label_visibility="collapsed",
+    )
 st.session_state.active_mode = selected_mode
+
+# On-screen 1-click AI Provider switcher (Auto failover OR direct pick!)
+with ms_col2:
+    provider_opts = [
+        ("auto", "⚡ AI: Tự động (Gemini → GitHub → OpenRouter)"),
+        ("gemini", f"💎 Gemini ({cfg.get('gemini_vision_model', 'gemini-2.5-flash')})" + ("" if gemini_ok else " [chưa có Key]")),
+        ("github", f"🐙 GitHub Models ({cfg.get('github_models_model', 'openai/gpt-4o')})" + ("" if github_ok else " [chưa có Key]")),
+        ("openrouter", f"🌐 OpenRouter ({str(cfg.get('openrouter_model', 'qwen-vl:free')).split('/')[-1]})" + ("" if openrouter_ok else " [chưa có Key]")),
+    ]
+    if groq_ok:
+        provider_opts.append(("groq", f"🚀 Groq ({str(cfg.get('groq_model', 'llama-4')).split('/')[-1]})"))
+    p_keys = [p[0] for p in provider_opts]
+    p_labels = {p[0]: p[1] for p in provider_opts}
+    cur_vp = cfg.get("vision_provider_mode", "auto")
+    if cur_vp not in p_keys:
+        cur_vp = "auto"
+    picked_vp = st.selectbox(
+        "Động cơ AI xử lý",
+        p_keys,
+        index=p_keys.index(cur_vp),
+        format_func=lambda k: p_labels[k],
+        label_visibility="collapsed",
+        help="Chọn 'Tự động' để tự xoay vòng khi lỗi 503/429, hoặc chọn cố định Gemini / GitHub Models / OpenRouter.",
+    )
+    if picked_vp != cfg.get("vision_provider_mode"):
+        st.session_state.config["vision_provider_mode"] = picked_vp
+        cfg = st.session_state.config
 
 # ---------------------------------------------------------------------------
 # Workspace Toolbar: Doc Info, Zoom, Focus Crop, Before/After & Clear
@@ -1340,15 +1404,15 @@ if selected_mode == "🤖 Ra lệnh AI (PDFSimpli)":
     def _format_provider_note(meta: Optional[Dict[str, Any]]) -> str:
         if not meta:
             return ""
-        prov = meta.get("provider", "gemini")
+        prov_lbl = meta.get("provider_label") or meta.get("provider", "AI")
         mdl = meta.get("used_model", "")
-        if prov == "backup_openai_compat":
-            return f"🛡️ Đã tự động dùng AI Dự phòng `{mdl}`"
+        if meta.get("provider_fallback_triggered"):
+            return f"🛡️ Tự động chuyển dự phòng sang **{prov_lbl}** (`{mdl}`)"
         if meta.get("model_fallback_triggered"):
-            return f"⚡ Gemini tự động chuyển sang model `{mdl}` (tránh quá tải 503/429)"
+            return f"⚡ **{prov_lbl}** tự động chuyển model sang `{mdl}` (tránh 503/429)"
         if meta.get("fallback_triggered"):
-            return f"⚡ Đã tự động dùng Gemini Key #{meta.get('used_key_index')} (`{mdl}`)"
-        return f"✅ Xử lý bởi `{mdl}`"
+            return f"⚡ **{prov_lbl}** dùng Key #{meta.get('used_key_index', 1)} (`{mdl}`)"
+        return f"✅ Xử lý bởi **{prov_lbl}** (`{mdl}`)"
 
     cmd_left, cmd_right = st.columns([1.42, 1.18], gap="medium")
     cmd_preview_img: Optional[Image.Image] = None
