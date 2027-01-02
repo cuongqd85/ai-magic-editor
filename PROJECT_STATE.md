@@ -8,8 +8,8 @@
 - **GitHub:** https://github.com/cuongqd85/ai-magic-editor (nhánh `main`, commit `513f568`)
 - **Đường dẫn làm việc chính:** `G:\My Drive\Ca nhan\Antigravaty\AI Magic`
 - **Thư mục Google Drive:** `G:\My Drive\Ca nhan\Antigravaty\AI Magic`
-- **Cập nhật lần cuối:** `2026-12-27 20:11:03 +07:00` bởi máy `DESKTOP-P8KVU5O`
-- **Ngữ cảnh chat gần nhất:** Phiên gần nhất: **AI Magic Editor v3.0 Upgrade** (`2026-12-16 20:32`, máy `DESKTOP-P8KVU5O`, 170 bước) — xem chi tiết tại `.antigravity/LAST_CHAT_HANDOFF.md`.
+- **Cập nhật lần cuối:** `2027-01-02 18:40:00 +07:00`
+- **Ngữ cảnh chat gần nhất:** Nâng cấp giao diện **AI Magic Studio** lên kiến trúc **FastAPI (`api_server.py`) + React/Vite/Tailwind (`web-ui/`)** trên nhánh `ui-upgrade` (giữ nguyên `app.py` và `core/` làm dự phòng).
 
 ---
 
@@ -22,16 +22,22 @@ _(Chưa có chỉ đạo mới từ Web Command Center — có thể thêm 24/7 
 
 ## ✅ Đã hoàn thành (Completed)
 - Nâng cấp v3.0 (15/12/2026): Global Auto-Deskew + Reverse ROI Composite, chống đen mực chữ, làm sạch cột gradient, batch render 2-pass, ưu tiên AI localization & Canvas handoff.
+- Nâng cấp giao diện Web Studio (02/01/2027, nhánh `ui-upgrade`):
+  - `DESIGN.md`: Thiết kế Creative AI Studio tối giản hiện đại (Light/Dark + Modern Web Guidance).
+  - `api_server.py`: FastAPI cục bộ `127.0.0.1:8766`, CORS chặt `localhost/127.0.0.1`, chống path traversal, gọi trực tiếp `core/`, serve `web-ui/dist`.
+  - `web-ui/`: React 19 + TypeScript + Vite 6 + Tailwind v4 với 5 chế độ Studio đầy đủ, `<dialog closedby="any">`, Light/Dark mode.
+  - `start_web_ui.ps1`: Launcher PowerShell 5.1 đồng bộ build sang `%LOCALAPPDATA%\AI_Magic\web-ui-build` tránh lỗi `EBADF` trên Google Drive ảo.
 
 ---
 
 ## 🚧 Đang làm dở (In Progress)
-- Hiện sạch thay đổi theo mốc đóng gói `CP-2026-12-27-01` (sẵn sàng tiếp tục triển khai).
+- Đã hoàn tất và kiểm chứng build + backend trên nhánh `ui-upgrade`, chờ coordinator kiểm toán và đẩy lên GitHub.
 
 ---
 
 ## 🎯 Bước tiếp theo (Next Actions)
-- [ ] Chạy/deploy trực tiếp từ G:\My Drive\Ca nhan\Antigravaty\AI Magic (bản scratch cũ cũng đã được pull fast-forward lên v3.0 để tránh lệch).
+- [ ] Coordinator kiểm toán nhánh `ui-upgrade`, merge vào `main` và push lên GitHub khi sẵn sàng.
+- [ ] Chạy thử thực tế bằng `powershell -ExecutionPolicy Bypass -File .\start_web_ui.ps1`.
 
 ---
 
